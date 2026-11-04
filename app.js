@@ -11,10 +11,14 @@ let realizedList = [];
 let usdTwdRate = 32.25;
 let liveQuotes = {}; // 最新價
 let livePrev = {};   // 前一日收盤價 (算今日漲跌幅用)
+let liveMeta = {};   // 每檔最近一次更新：{ ts, delayed }
 let liveStale = {};  // true = 目前顯示的不是即時成交價 (昨收 / 延遲價)
 let expandedSet = new Set(); // 目前展開「分批成本」的股票
 
 let countdownSeconds = 60;
+let retryTimer = null;       // 抓不到報價時的快速重試
+let lastFetchAt = 0;
+let staleRetriesLeft = 2;    // 剛開頁面 / 手動更新時，只有非即時價也會多試幾次
 let timerInterval = null;
 
 // 若上次同步失敗，先重試同步，避免被雲端舊資料覆蓋
@@ -156,6 +160,15 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // 3. 啟動計時器
   startCountdown();
+
+  // 手機切回分頁 / 螢幕解鎖時，計時器常被系統暫停，回來就馬上更新
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastFetchAt > 30000) {
+      staleRetriesLeft = 2;
+      countdownSeconds = 60;
+      refreshAll();
+    }
+  });
 });
 
 // ---------- 表單：代號 / 名稱自動帶入 ----------
@@ -419,6 +432,7 @@ async function switchAccount() {
   liveQuotes = {};
   livePrev = {};
   liveStale = {};
+  liveMeta = {};
   expandedSet = new Set();
   loadSavedQuotes();
   localStorage.setItem("currentAccount", currentAccount);
@@ -606,6 +620,7 @@ async function manualRefresh() {
   }
 
   countdownSeconds = 60;
+  staleRetriesLeft = 2;
   await refreshAll();
 
   if (refreshBtn) {
@@ -660,18 +675,30 @@ function deleteStock(symbol) {
 window.deleteStock = deleteStock;
 
 // ---------- 抓取即時價格 ----------
-function applyQuote(symbol, price, prev, stale) {
+function applyQuote(symbol, price, prev, stale, delayed) {
   if (!(price > 0)) return; // 價格為 0 或無效時，保留上次的價格
-  // 這次沒有真正的成交價 (只有昨收 / 參考價)，而且之前已有價格 → 保留舊的
-  if (stale && liveQuotes[symbol] !== undefined) return;
+  const now = Date.now();
+  const meta = liveMeta[symbol];
+  if (stale) {
+    if (!delayed) {
+      // 只有昨收 / 日資料：已經有價格就不覆蓋
+      if (liveQuotes[symbol] !== undefined) return;
+    } else if (meta && !meta.delayed && now - meta.ts < 3 * 60 * 1000) {
+      // 延遲價：3 分鐘內剛拿到過即時價，就不用延遲價蓋掉它
+      return;
+    }
+    // 其餘情況：延遲價仍比「完全不動」好，會更新並標示 (非即時)
+  }
   liveQuotes[symbol] = price;
   liveStale[symbol] = !!stale;
+  liveMeta[symbol] = { ts: now, delayed: !!stale };
   if (prev) livePrev[symbol] = prev;
   else delete livePrev[symbol];
   if (!stale) saveQuote(symbol, price, prev);
 }
 
-async function fetchData() {
+async function fetchData(attempt = 0) {
+  clearTimeout(retryTimer);
   if (holdings.length === 0) {
     renderAll();
     return;
@@ -686,7 +713,7 @@ async function fetchData() {
     try {
       const res = await fetch(
         `${WORKER_URL}?symbols=${encodeURIComponent(symbols.join(","))}&_=${Date.now()}`,
-        { cache: "no-store" }
+        { cache: "no-store", signal: AbortSignal.timeout(15000) }
       );
       if (!res.ok) return;
       const data = await res.json();
@@ -696,13 +723,13 @@ async function fetchData() {
         } else {
           // 同一檔的多單、空單共用同一個報價
           holdings.filter(h => !isFut(h) && qsymOf(h) === q.symbol)
-            .forEach(h => applyQuote(h.symbol, q.regularMarketPrice, q.regularMarketPreviousClose, q.stale || q.estimated));
+            .forEach(h => applyQuote(h.symbol, q.regularMarketPrice, q.regularMarketPreviousClose, q.stale || q.estimated, q.delayed));
         }
       });
     } catch (e) {
       console.error("抓取股價失敗:", e);
     }
-  })();
+  })().then(() => renderAll());
 
   // 期貨 (一個合約的多單、空單共用同一個報價)
   const futTask = (async () => {
@@ -710,7 +737,7 @@ async function fetchData() {
     try {
       const res = await fetch(
         `${WORKER_URL}?futures=${encodeURIComponent(futKeys.join(","))}&_=${Date.now()}`,
-        { cache: "no-store" }
+        { cache: "no-store", signal: AbortSignal.timeout(15000) }
       );
       if (!res.ok) return;
       const data = await res.json();
@@ -721,14 +748,23 @@ async function fetchData() {
     } catch (e) {
       console.error("抓取期貨報價失敗:", e);
     }
-  })();
+  })().then(() => renderAll());
 
   await Promise.all([stockTask, futTask]);
 
   const missing = holdings.filter(h => liveQuotes[h.symbol] === undefined).map(h => h.symbol);
   if (missing.length) console.warn("抓不到報價:", missing);
 
+  lastFetchAt = Date.now();
   renderAll();
+
+  // 抓不到 (或只拿到非即時價) 的標的，過幾秒自動再試，不必等下一個 60 秒
+  const missingNow = holdings.some(h => liveQuotes[h.symbol] === undefined);
+  const staleNow = holdings.some(h => liveStale[h.symbol]);
+  if (attempt < 3 && (missingNow || (staleNow && staleRetriesLeft > 0))) {
+    if (!missingNow) staleRetriesLeft--;
+    retryTimer = setTimeout(() => fetchData(attempt + 1), 3000 * (attempt + 1));
+  }
 }
 
 // ---------- 畫面渲染 ----------
