@@ -194,7 +194,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if(chartView?.chart){chartView.chart.timeScale().fitContent();chartView.chart.priceScale("right").applyOptions({autoScale:true});}
   });
   document.getElementById("chartClose").addEventListener("click",()=>{disposeChart();document.getElementById("quoteDialog").close();});
-  document.getElementById("chartInterval").addEventListener("change",()=>{ if(chartView && window.LightweightCharts){chartView.interval=document.getElementById("chartInterval").value; resetChart(); loadChartHistory();} });
+  document.getElementById("chartInterval").addEventListener("change",()=>{
+    if(!chartView)return;
+    const interval=el4("chartInterval").value;
+    chartView.interval=interval;rememberChartPreference44(isFut(quoteSubjects().find(h=>h.symbol===chartView.symbol)||{} )?"futuresInterval":"interval",interval);
+    if(chartView.chart&&window.LightweightCharts){resetChart();loadChartHistory();}
+  });
 });
 
 // ---------- 表單：代號 / 名稱自動帶入 ----------
@@ -1152,15 +1157,43 @@ function chartLibrary(){
   }).catch(e=>{chartLibraryPromise=null;throw e;});
   return chartLibraryPromise;
 }
+// Chart preferences are browser-local, independent of account holdings and cloud KV.
+const CHART_PREF_KEY44="stockChartPreferencesV44";
+const CHART_PREF_ALLOWED44={
+  interval:["line","1m","5m","15m","30m","60m","1d","1wk","1mo"],
+  futuresInterval:["line","1m","5m","15m","30m","60m"],
+  overlay:["none","ma","boll"],osc:["none","kd","rsi","macd","bias"]
+};
+let chartPreference44=readChartPreference44();
+function readChartPreference44(){
+  const out={interval:"line",futuresInterval:null,overlay:"none",osc:"none"};
+  try{
+    const saved=JSON.parse(localStorage.getItem(CHART_PREF_KEY44)||"null");
+    for(const key of Object.keys(CHART_PREF_ALLOWED44))if(CHART_PREF_ALLOWED44[key].includes(saved?.[key]))out[key]=saved[key];
+  }catch{}
+  return out;
+}
+function rememberChartPreference44(key,value){
+  if(!CHART_PREF_ALLOWED44[key]?.includes(value))return;
+  chartPreference44={...chartPreference44,[key]:value};
+  try{localStorage.setItem(CHART_PREF_KEY44,JSON.stringify(chartPreference44));}catch{}
+}
+function chartPreferenceFor44(futures){
+  const p=chartPreference44;
+  const interval=futures?(p.futuresInterval??(longChart4(p.interval)?"5m":p.interval)):p.interval;
+  return {interval,overlay:p.overlay,osc:p.osc};
+}
 async function openChart(symbol){
   const h=quoteSubjects().find(x=>x.symbol===symbol);if(!h)return;
   disposeChart();
   const dialog=document.getElementById("quoteDialog");
   document.getElementById("chartTitle").textContent=h.name+" · "+(isFut(h)?h.fkey:qsymOf(h));
   const select=document.getElementById("chartInterval");
-  select.value="line";for(const o of select.options)o.disabled=isFut(h)&&longChart4(o.value);
-  document.getElementById("chartOverlay").value="none";document.getElementById("chartOsc").value="none";document.getElementById("indicatorPanel").hidden=true;document.getElementById("orderPanel").hidden=true;
-  chartView={symbol,interval:"line",history:null,nextHistory:Infinity,loading:false,zone:h.market==="US"?"America/New_York":"Asia/Taipei",serial:0,fit:true};
+  const pref=chartPreferenceFor44(isFut(h));
+  for(const o of select.options)o.disabled=isFut(h)&&longChart4(o.value);
+  select.value=pref.interval;
+  document.getElementById("chartOverlay").value=pref.overlay;document.getElementById("chartOsc").value=pref.osc;document.getElementById("indicatorPanel").hidden=true;document.getElementById("orderPanel").hidden=true;
+  chartView={symbol,interval:pref.interval,history:null,nextHistory:Infinity,loading:false,zone:h.market==="US"?"America/New_York":"Asia/Taipei",serial:0,fit:true};
   document.getElementById("chartReadout").textContent="載入中…";
   document.getElementById("chartStatus").textContent="正在載入圖表";
   if(!dialog.open)dialog.showModal();
@@ -1653,7 +1686,11 @@ function setupV4(){
   setupWatchLookup4(guard);
   el4("watchRows").onclick=e=>{const c=e.target.closest("[data-watch-chart]"),d=e.target.closest("[data-watch-remove]");if(c)openChart(c.dataset.watchChart);if(d&&guard()&&confirm("移除自選股？")){portfolioV4.watchlist=portfolioV4.watchlist.filter(x=>x.symbol!==d.dataset.watchRemove);saveAndSync(false,true);}};
   el4("benchmarkBtn").onclick=async()=>{const btn=el4("benchmarkBtn");if(portfolioV4.snapshots.length<2){el4("benchmarkStatus").textContent="至少需要兩個不同日期的有效資產快照。";return;}const gen=accountGeneration;btn.disabled=true;try{const rows=await Promise.all(["^TWII","^GSPC"].map(async symbol=>{try{const p=new URLSearchParams({action:"history",symbol,interval:"1d"}),r=await fetch(WORKER_URL+"?"+p,{signal:AbortSignal.timeout(35000)});return r.ok?await r.json():null;}catch{return null;}}));if(gen===accountGeneration){benchmarkData=rows;renderBenchmark4();}}finally{btn.disabled=false;}};
-  for(const id of ["chartOverlay","chartOsc"])el4(id).onchange=updateChartFromSamples;
+  for(const [id,key] of [["chartOverlay","overlay"],["chartOsc","osc"]])el4(id).onchange=()=>{
+    if(!chartView)return;
+    rememberChartPreference44(key,el4(id).value);
+    updateChartFromSamples();
+  };
   el4("orderToggle").onclick=()=>{el4("orderPanel").hidden=!el4("orderPanel").hidden;updateChartFromSamples();};
 }
 
