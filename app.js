@@ -1300,7 +1300,7 @@ function resetChart(){
     v.chart.addSeries(L.LineSeries,{color:"#00d2ff",lineWidth:2})):
     v.chart.addSeries(L.CandlestickSeries,{upColor:"#ff6767",downColor:"#00d99a",borderUpColor:"#ff6767",borderDownColor:"#00d99a",wickUpColor:"#ff6767",wickDownColor:"#00d99a"});
   v.volumeUnit=chartVolumeUnit(h);
-  v.volume=v.chart.addSeries(L.HistogramSeries,{priceScaleId:"left",title:"成交量（"+v.volumeUnit+"）",priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)},lastValueVisible:false,priceLineVisible:false});
+  v.volume=v.chart.addSeries(L.HistogramSeries,{priceScaleId:"left",title:"",priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)},lastValueVisible:false,priceLineVisible:false});
   v.volume.priceScale().applyOptions({scaleMargins:{top:.79,bottom:0}});
   v.avg=v.chart.addSeries(L.LineSeries,{color:"#f4c361",lineWidth:1,priceLineVisible:false,lastValueVisible:false});
   v.chart.subscribeCrosshairMove(param=>{
@@ -1392,7 +1392,7 @@ function updateChartFromSamples(){
     v.signature=signature;
     v.series.setData(bars.map(b=>v.interval==="line"?{time:b.time,value:b.close}:{time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));
     v.volume.setData(volumeBars);
-    v.volume.applyOptions({title:v.volumeScope+"（"+v.volumeUnit+"）"});
+    v.volume.applyOptions({title:""});
     let weighted=0,volume=0;
     const average=[];
     if(["line","1m","5m"].includes(v.interval)){
@@ -1772,11 +1772,11 @@ function renderIndicators4(v,bars,volumeBars=[]){
     const key="1:volume:hist";desired.add(key);
     let series=v.indicatorSeries.get(key);
     if(!series){
-      series=v.chart.addSeries(L.HistogramSeries,{title:(v.volumeScope||"成交量")+"（"+v.volumeUnit+"）",priceScaleId:"right",base:0,color:"#64748b",priceLineVisible:false,lastValueVisible:false,priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)}},1);
+      series=v.chart.addSeries(L.HistogramSeries,{title:"",priceScaleId:"right",base:0,color:"#64748b",priceLineVisible:false,lastValueVisible:false,priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)}},1);
       v.indicatorSeries.set(key,series);
       series.priceScale().applyOptions({autoScale:true,scaleMargins:{top:.1,bottom:0}});
     }
-    series.applyOptions({title:(v.volumeScope||"成交量")+"（"+v.volumeUnit+"）"});
+    series.applyOptions({title:""});
     series.setData(volumeBars.map(b=>({time:b.time,value:b.value,color:b.color})));
   }
   for(const [pane,items] of [[0,data.main],[1,data.sub]]){
