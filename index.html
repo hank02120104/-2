@@ -182,8 +182,15 @@
       padding-top: 8px;
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+      min-width: 0;
+      overflow-x: auto;
       font-weight: bold;
     }
+    .pnl-box > span { flex-shrink: 0; }
+    .pnl-box > span:last-child { text-align: right; margin-left: auto; }
 
     .lots-toggle {
       cursor: pointer;
@@ -535,6 +542,6 @@
     <p class="chart-credit">圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a></p>
   </dialog>
   <!-- 帶版本號引入腳本，防手機瀏覽器快取 -->
-  <script src="app.js?v=4.0.9"></script>
+  <script src="app.js?v=4.0.10"></script>
 </body>
 </html>

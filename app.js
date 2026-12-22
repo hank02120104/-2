@@ -993,7 +993,7 @@ function renderAll() {
             <div>${fut ? (item.side === "S" ? "空單" : "多單") : short ? "空單" : "持有"}: ${fmtQty(item, qty)}</div>
             <div class="span2">${fut ? "名目價值" : short ? "空單市值" : "市值"}(NT): $${Math.round(valTwd).toLocaleString()}${fut ? ` <span class="chg chg-na">每點 ${mult}</span>` : ""}</div>
             <div class="pnl-box ${colorClass}">
-              <span>未實現損益（未扣費稅）:</span>
+              <span title="尚未扣除手續費及交易稅">未實現損益:</span>
               <span>${sign}$${Math.round(pnlTwd).toLocaleString()} (${pnlExtra})</span>
             </div>
             <div class="span2 ${pnlClass4(estimatedNet)}" title="以已知或預設費用估計來回費稅，美股按目前匯率估算，不含借款借券與持有期間費用">預估扣費後: ${money4(estimatedNet)}</div>
