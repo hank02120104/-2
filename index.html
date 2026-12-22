@@ -70,8 +70,9 @@
     .stat-value { font-size: 26px; font-weight: 800; letter-spacing: -0.5px; }
     .stat-sub { font-size: 12px; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; align-items: center; }
 
-    .val-down { color: var(--red); }
-    .val-up { color: var(--green); }
+    .val-down { color: var(--green); }
+    .val-up { color: var(--red); }
+    .val-flat { color: var(--muted); }
 
     .btn-primary {
       background: #3b82f6;
@@ -406,12 +407,12 @@
       <div class="v4-inset"><div class="v4-head"><h3>持股配置</h3><select id="allocationMode" aria-label="配置維度"><option value="symbol">個股曝險</option><option value="market">市場曝險</option><option value="industry">產業曝險</option><option value="side">多空曝險</option><option value="assets">現金／資產</option></select></div><div class="v4-alloc"><div id="allocationRing"><span>尚無資料</span></div><div id="allocationLegend"></div></div><p class="v4-note" id="allocationHint"></p></div>
     </div>
     <details id="portfolioSettings"><summary>現金、資金進出及交易成本設定</summary>
-      <form id="cashStartForm" class="v4-form"><label>啟用資產追蹤：起始可用現金及保證金本金（NTD）<input id="openingCash" type="number" step="any" required placeholder="不含持股市值及未實現損益"></label><button class="btn-primary" type="submit">設定起始現金</button></form>
-      <p class="v4-note" id="cashModelHint">以手動輸入之現金本金為起點，新交易自動記帳；不推算舊交易資金流。空單擔保、本金及期貨保證金請包含於起始現金，勿重複計入未實現損益。</p>
+      <form id="cashStartForm" class="v4-form"><label>啟用資產追蹤：起始可用現金及保證金本金（NTD）<input id="openingCash" type="number" step="any" required placeholder="不含持股市值及未實現損益"></label><button class="btn-primary" type="submit">設定起始現金</button><button class="btn-primary" id="editOpeningCash" type="button" hidden>修改起始現金</button><button class="btn-primary" id="resetAssetTracking" type="button" hidden>重設資產追蹤</button></form>
+      <p class="v4-note" id="cashModelHint">以手動輸入之現金本金為起點，新交易自動記帳；不推算舊交易資金流。若原始本金填錯，使用「修改起始現金」；新增資金請用入金／出金。空單擔保、本金及期貨保證金請包含於起始現金，勿重複計入未實現損益。</p>
       <form id="cashFlowForm" class="v4-form"><label>類型<select id="cashFlowType"><option value="deposit">入金</option><option value="withdraw">出金</option><option value="dividend">現金股利（實收）</option><option value="expense">借券／融券／其他費用</option><option value="correction">現金更正（正負）</option></select></label><label>金額（NTD）<input id="cashFlowAmount" type="number" step="any" required></label><label>備註<input id="cashFlowNote" placeholder="選填"></label><button class="btn-primary" type="submit">記錄</button><button type="button" class="btn-primary" id="stockDividendBtn">登記股票股利</button></form>
       <div class="v4-table-wrap"><table class="v4-table"><thead><tr><th>日期</th><th>類型</th><th>金額（NTD）</th><th>備註</th></tr></thead><tbody id="cashLedgerRows"></tbody></table></div>
-      <form id="feeForm" class="v4-form"><label>台股手續費率 %<input name="twFee" type="number" min="0" max="100" step="0.000001" placeholder="依券商填寫"></label><label>台股賣出稅率 %<input name="twTax" type="number" min="0" max="100" step="0.000001"></label><label>美股每筆固定費 USD<input name="usFee" type="number" min="0" step="any"></label><label>美股賣出費率 %<input name="usTax" type="number" min="0" max="100" step="0.000001"></label><label>期貨每口手續費 NTD<input name="futFee" type="number" min="0" step="any"></label><label>期貨交易稅率 %<input name="futTax" type="number" min="0" max="100" step="0.000001"></label><button class="btn-primary" type="submit">儲存費率</button></form>
-      <p class="v4-note">費率依券商及商品自行設定，未填視為未知而非免收；每筆交易亦可輸入實際費用總額。舊紀錄不追溯重算，不同 ETF、當沖、特殊商品的稅費請手動覆蓋。</p>
+      <form id="feeForm" class="v4-form"><label>台股手續費率 %<input name="twFee" type="number" min="0" max="100" step="0.000001" placeholder="預設 0.1425"></label><label>台股賣出稅率 %<input name="twTax" placeholder="一般股票 0.3" type="number" min="0" max="100" step="0.000001"></label><label>美股每筆固定費 USD<input name="usFee" placeholder="預設 0（零佣金假設）" type="number" min="0" step="any"></label><label>美股賣出費率 %<input name="usTax" placeholder="預設 0.00206（SEC）" type="number" min="0" max="100" step="0.000001"></label><label>期貨每口手續費 NTD<input name="futFee" placeholder="依商品交易所費用" type="number" min="0" step="any"></label><label>期貨交易稅率 %<input name="futTax" placeholder="預設 0.002" type="number" min="0" max="100" step="0.000001"></label><button class="btn-primary" type="submit">儲存費率</button></form>
+      <p class="v4-note">留白採預設估算，明確填 0 才視為自訂零費率。台股手續費 0.1425%／一般股票賣出稅 0.3%／ETF 0.1%；期貨股價類稅率 0.002%（雙邊），手續費按交易所交易及結算費估算，不含券商加收。美股採零佣金假設，賣出 SEC 0.00206% 及 2026 FINRA TAF 估算；自訂賣出費率覆蓋監管費組合。當沖、債券 ETF、特殊商品、最低收費與折扣請按實際費稅覆蓋。已實現的舊資料不追溯重算。</p>
     </details>
   </section>
   <div class="form-card">
@@ -452,7 +453,8 @@
           <input type="number" id="futQty" step="1" min="0" placeholder="口數">
         </div>
         <input type="text" id="tradeIndustry" placeholder="產業分類（選填）">
-        <input type="number" min="0" step="any" id="tradeFee" placeholder="本筆實際費稅（原幣，選填）">
+        <select id="tradeTaxClass" aria-label="台股商品稅別"><option value="auto">台股稅別：自動（一般股票／00 ETF）</option><option value="stock">一般股票（0.3%）</option><option value="etf">ETF／適用 0.1% 商品</option><option value="bondETF">符合免稅條件的債券 ETF（至 2026/12/31）</option></select>
+        <input type="number" min="0" step="any" id="tradeFee" placeholder="實際費稅（留白自動估算）">
         <input type="number" min="0" step="any" id="tradeFx" placeholder="美股成交匯率（選填）">
         <button type="submit" class="btn-add" disabled>加入投資組合</button>
       </div>
@@ -490,7 +492,7 @@
   </section>
   <section class="v4-card" id="watchPanel">
     <div class="v4-head"><h2>自選股</h2><select id="watchSort" aria-label="排序"><option value="name">名稱</option><option value="change">漲跌幅</option><option value="volume">成交量（同市場內）</option><option value="group">群組</option></select></div>
-    <form id="watchForm" class="v4-form"><label>市場<select id="watchMarket"><option value="TW">上市</option><option value="TWO">上櫃</option><option value="US">美股</option></select></label><label>代號<input id="watchSymbol" required placeholder="2330 / NVDA"></label><label>名稱<input id="watchName" placeholder="選填"></label><label>群組<input id="watchGroup" placeholder="例如 AI／金融"></label><button class="btn-primary" type="submit">加入自選</button></form>
+    <form id="watchForm" class="v4-form"><label>市場<select id="watchMarket"><option value="TW">上市</option><option value="TWO">上櫃</option><option value="US">美股</option></select></label><label>代號<input id="watchSymbol" required placeholder="2330 / NVDA" autocomplete="off"></label><label>名稱<input id="watchName" placeholder="自動帶入，可修改" autocomplete="off"></label><label>群組<input id="watchGroup" placeholder="例如 AI／金融"></label><button class="btn-primary" type="submit">加入自選</button></form><p class="v4-note" id="watchLookupHint" role="status">輸入台股或美股代號，自動帶入名稱及市場；查不到仍可手動新增。</p>
     <div class="v4-table-wrap"><table class="v4-table"><thead><tr><th>群組</th><th>標的</th><th>現價</th><th>漲跌幅</th><th>累計量</th><th>操作</th></tr></thead><tbody id="watchRows"></tbody></table></div>
   </section>
   <div class="ticker-bar">
@@ -525,6 +527,6 @@
     <p class="chart-credit">圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a></p>
   </dialog>
   <!-- 帶版本號引入腳本，防手機瀏覽器快取 -->
-  <script src="app.js?v=4.0.0"></script>
+  <script src="app.js?v=4.0.2"></script>
 </body>
 </html>

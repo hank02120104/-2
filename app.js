@@ -96,6 +96,10 @@ const qsymOf = h => h.qsym || h.symbol; // 空單的 symbol 帶 #S，查報價�
 const marketLabel = h =>
   isFut(h) ? `期貨·${h.side === "S" ? "空" : "多"}` : h.side === "S" ? `${h.market}·空` : h.market;
 
+function pnlClass4(v) {
+  return !Number.isFinite(v)||v===0?"val-flat":v>0?"val-up":"val-down";
+}
+
 function fmtPct(v) {
   return `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
 }
@@ -110,7 +114,7 @@ function normalizeHoldings(list) {
     if (Array.isArray(h.lots)) {
       lots = h.lots
         .filter(l => l && Number(l.qty) > 0)
-        .map(l => ({ id: l.id || uid(), cost: Number(l.cost), qty: Number(l.qty), date: l.date || "", feeOrig: number4(l.feeOrig), feeKind:l.feeKind||"", entryRate:number4(l.entryRate) }));
+        .map(l => ({ id: l.id || uid(), cost: Number(l.cost), qty: Number(l.qty), date: l.date || "", feeOrig: number4(l.feeOrig), feeKind:l.feeKind||"", entryRate:number4(l.entryRate), taxClass:l.taxClass||h.taxClass||"auto" }));
     } else {
       lots = Number(h.qty) > 0
         ? [{ id: uid(), cost: Number(h.cost), qty: Number(h.qty), date: "" }]
@@ -125,7 +129,7 @@ function normalizeHoldings(list) {
         : h.side === "S"
         ? { side: "S", qsym: h.qsym || String(h.symbol).split("#")[0] }
         : {};
-      map.set(h.symbol, { symbol: h.symbol, name: h.name || "", market: h.market || "US", lots, industry:h.industry||"", ...extra });
+      map.set(h.symbol, { symbol: h.symbol, name: h.name || "", market: h.market || "US", lots, industry:h.industry||"",taxClass:h.taxClass||"auto", ...extra });
     }
   });
   return [...map.values()].filter(h => h.lots.length > 0);
@@ -202,6 +206,7 @@ function updateQtyInputs() {
   const costEl = document.getElementById("cost");
   const futBox = document.getElementById("futFields");
   const sideEl = document.getElementById("stockSide");
+  const taxEl=document.getElementById("tradeTaxClass");if(taxEl)taxEl.hidden=!["TW","TWO"].includes(market);
   if (!lotsEl || !oddEl) return;
 
   const fut = market === "FUT";
@@ -255,19 +260,21 @@ function buildSymbol(symbol, market) {
 }
 
 function addLot(symbol, name, market, cost, qty, extra = {}) {
-  const h={market,...extra}, fee=tradeFee4(h,cost,qty,"entry",number4(document.getElementById("tradeFee").value));
+  const taxClass=["TW","TWO"].includes(market)?(el4("tradeTaxClass").value||"auto"):"auto";
+  const h={symbol,market,taxClass,...extra}, fee=tradeFee4(h,cost,qty,"entry",number4(document.getElementById("tradeFee").value));
   const rate=market==="US"?(number4(document.getElementById("tradeFx").value)||validFx4()):1;
   const industry=document.getElementById("tradeIndustry").value.trim();
   if(cashEnabled4()&&(fee.amount===null||!(rate>0))) {alert("未提供完整費用或匯率，請先補現金更正；本筆現金記帳暫不完整。");portfolioV4.cashIncomplete=true;}
-  const lot = { id: uid(), cost, qty, date: new Date().toLocaleDateString("zh-TW"),feeOrig:fee.amount,feeKind:fee.kind,entryRate:rate };
-  if(cashEnabled4()&&rate>0) ledger4("entry",-(dirOf(h)>0&&!isFut(h)?cost*qty:0)*rate-(fee.amount??0)*rate,name||symbol);
+  const lot = { id: uid(), cost, qty, date: new Date().toLocaleDateString("zh-TW"),feeOrig:fee.amount,feeKind:fee.kind,entryRate:rate,taxClass };
+  if(cashEnabled4()&&rate>0) ledger4("entry",-(dirOf(h)>0&&!isFut(h)?cost*qty:0)*rate-(fee.amount??0)*rate,(name||symbol)+(fee.kind==="估算"?"（費稅估算）":""));
   const existing = holdings.find(h => h.symbol === symbol);
   if (existing) {
     existing.lots.push(lot); // 同一檔股票：加一批，成本自動合併計算
     if (!existing.name && name) existing.name = name;
     if(industry)existing.industry=industry;
+    if(taxClass!=="auto")existing.taxClass=taxClass;
   } else {
-    holdings.push({ symbol, name, market, lots: [lot], industry, ...extra });
+    holdings.push({ symbol, name, market, lots: [lot], industry,taxClass, ...extra });
   }
 }
 
@@ -542,7 +549,7 @@ function sellStock(symbol) {
   }
 
   const suggested=tradeFee4(item,sellPrice,sellQty,"exit",null);
-  const feeInput=prompt("本次實際費稅總額（原幣）；留白採設定費率"+(suggested.amount===null?"（目前未知）":"（估算 "+suggested.amount.toFixed(2)+"）"),"");
+  const feeInput=prompt("本次實際費稅總額（原幣）；留白自動估算（含預設；當沖／特殊稅率請填實際費稅）"+(suggested.amount===null?"（目前未知）":"（估算 "+suggested.amount.toFixed(2)+"）"),"");
   if(feeInput===null)return;
   if(feeInput.trim()!==""&&(!(number4(feeInput)>=0)||number4(feeInput)===null)){alert("費用無效");return;}
   const exitFee=tradeFee4(item,sellPrice,sellQty,"exit",number4(feeInput));
@@ -565,13 +572,16 @@ function sellStock(symbol) {
     pnlOrig += dirOf(item) * (sellPrice - lot.cost) * take * multOf(item);
     costSum += lot.cost * take;
     const entryRate=item.market==="US"?number4(lot.entryRate):1;
-    const entryFee=number4(lot.feeOrig);
+    const storedEntryFee=number4(lot.feeOrig);
+    const entryEstimate=storedEntryFee===null?tradeFee4({...item,taxClass:lot.taxClass||item.taxClass},lot.cost,lot.qty,"entry",null):null;
+    const entryFee=storedEntryFee??entryEstimate?.amount??null;
+    if(entryEstimate)estimated=true;
     if(entryFee===null||!(entryRate>0))complete=false;
     if(lot.feeKind==="估算")estimated=true;
     if(entryFee!==null&&entryRate>0)entryFeeTwd+=entryFee*take/lot.qty*entryRate;
     if(entryRate>0&&exitRate>0)fxPnl+=dirOf(item)*lot.cost*take*multOf(item)*(exitRate-entryRate);
     remain -= take;
-    if (lot.qty - take > 1e-9) newLots.push({ ...lot, qty: lot.qty - take,feeOrig:entryFee===null?null:entryFee*(lot.qty-take)/lot.qty });
+    if (lot.qty - take > 1e-9) newLots.push({ ...lot, qty: lot.qty - take,feeOrig:entryFee===null?null:entryFee*(lot.qty-take)/lot.qty,feeKind:entryEstimate?"估算":lot.feeKind });
   }
 
   const rate = item.market === "US" ? usdTwdRate : 1;
@@ -580,7 +590,7 @@ function sellStock(symbol) {
   const netPnlTwd=complete?pnlOrig*exitRate+fxPnl-entryFeeTwd-exitFee.amount*exitRate:null;
   if(cashEnabled4()){
     if(!(exitRate>0)||exitFee.amount===null)portfolioV4.cashIncomplete=true;
-    if(exitRate>0)ledger4("exit",(!fut&&!short?sellPrice*sellQty:pnlOrig)*exitRate-(exitFee.amount??0)*exitRate,item.name||item.symbol);
+    if(exitRate>0)ledger4("exit",(!fut&&!short?sellPrice*sellQty:pnlOrig)*exitRate-(exitFee.amount??0)*exitRate,(item.name||item.symbol)+(exitFee.kind==="估算"?"（費稅估算）":""));
   }
   realizedList.unshift({
     id: Date.now(),
@@ -930,8 +940,11 @@ function renderAll() {
         totalCostTwd += costTwd;
       }
 
+      const estEntry=item.lots.reduce((total,l)=>total+(number4(l.feeOrig)??tradeFee4({...item,taxClass:l.taxClass||item.taxClass},l.cost,l.qty,"entry",null).amount),0);
+      const estExit=tradeFee4(item,price,qty,"exit",null).amount;
+      const estimatedNet=hasQuote?pnlTwd-(estEntry+estExit)*rate:null;
       const isProfit = pnlTwd >= 0;
-      const colorClass = isProfit ? "val-up" : "val-down";
+      const colorClass = pnlClass4(pnlTwd);
       const sign = isProfit ? "+" : "";
 
       // 今日漲跌幅
@@ -940,7 +953,7 @@ function renderAll() {
       let chgText = "";
       if (hasQuote && prev > 0) {
         const chg = ((price - prev) / prev) * 100; // 今日漲跌看商品本身，不受多空影響
-        const chgClass = chg >= 0 ? "val-up" : "val-down";
+        const chgClass = pnlClass4(chg);
         chgText = ` ${fmtPct(chg)}`;
         chgHtml = `<span class="chg ${chgClass}">今日 ${fmtPct(chg)}</span>`;
       }
@@ -953,9 +966,9 @@ function renderAll() {
         return `
           <div class="lot-row">
             <span class="lot-date">${esc(l.date || "—")}</span>
-            <span>${short ? "放空" : "成本"} $${l.cost.toFixed(2)}</span>
+            <span title="${number4(l.feeOrig)===null?"本批費用未記錄，平倉時估算":"本批費稅 "+l.feeOrig.toFixed(2)+" "+esc(l.feeKind||"") }">${short ? "放空" : "成本"} $${l.cost.toFixed(2)}</span>
             <span>${fmtQty(item, l.qty)}</span>
-            <span class="${lotUp ? "val-up" : "val-down"}">${lotUp ? "+" : ""}$${Math.round(lotPnl).toLocaleString()}</span>
+            <span class="${pnlClass4(lotPnl)}">${lotUp ? "+" : ""}$${Math.round(lotPnl).toLocaleString()}</span>
             <button class="btn-lot-del" onclick="deleteLot(${esc(JSON.stringify(item.symbol))},${esc(JSON.stringify(l.id))})">✕</button>
           </div>`;
       }).join("");
@@ -975,9 +988,10 @@ function renderAll() {
             <div>${fut ? (item.side === "S" ? "空單" : "多單") : short ? "空單" : "持有"}: ${fmtQty(item, qty)}</div>
             <div class="span2">${fut ? "名目價值" : short ? "空單市值" : "市值"}(NT): $${Math.round(valTwd).toLocaleString()}${fut ? ` <span class="chg chg-na">每點 ${mult}</span>` : ""}</div>
             <div class="pnl-box ${colorClass}">
-              <span>未實現損益:</span>
+              <span>未實現損益（毛）:</span>
               <span>${sign}$${Math.round(pnlTwd).toLocaleString()} (${pnlExtra})</span>
             </div>
+            <div class="span2 ${pnlClass4(estimatedNet)}" title="以已知或預設費用估計來回費稅，美股按目前匯率估算，不含借款借券與持有期間費用">預估扣費後: ${money4(estimatedNet)}</div>
           </div>
           <div class="lots-toggle" onclick="toggleLots(${esc(JSON.stringify(item.symbol))})">
             ${expanded ? "▼" : "▶"} 分批成本 (${item.lots.length} 筆)
@@ -1002,7 +1016,7 @@ function renderAll() {
       if(!existing)grid.appendChild(card);
       oldCards.delete(item.symbol);
 
-      tickerHtml += `<span class="ticker-item ${colorClass}">${esc(fut ? item.name : qsymOf(item))}${short ? "(空)" : ""} $${price.toFixed(2)}${chgText} (${sign}$${Math.round(pnlTwd).toLocaleString()})</span>`;
+      tickerHtml += `<span class="ticker-item">${esc(fut ? item.name : qsymOf(item))}${short ? "(空)" : ""} $${price.toFixed(2)} <span class="${pnlClass4(prev>0&&hasQuote?price-prev:null)}">${chgText}</span> <span class="${colorClass}">(${sign}$${Math.round(pnlTwd).toLocaleString()})</span></span>`;
     });
     for(const old of oldCards.values()) old.remove();
     if(!grid.dataset.chartBound){grid.dataset.chartBound="1";grid.addEventListener("click",e=>{const btn=e.target.closest("[data-chart]");if(btn)openChart(btn.dataset.chart);});}
@@ -1018,20 +1032,20 @@ function renderAll() {
   const pnlEl = document.getElementById("totalPnl");
   if (pnlEl) {
     pnlEl.textContent = `${pnlSign}$${Math.round(totalPnl).toLocaleString()}`;
-    pnlEl.className = `stat-value ${totalPnl >= 0 ? "val-up" : "val-down"}`;
+    pnlEl.className = `stat-value ${pnlClass4(totalPnl)}`;
   }
 
   const pnlRateEl = document.getElementById("totalPnlRate");
   if (pnlRateEl) {
     pnlRateEl.textContent = `${pnlSign}${totalPnlRate.toFixed(2)}%`;
-    pnlRateEl.className = `stat-sub ${totalPnl >= 0 ? "val-up" : "val-down"}`;
+    pnlRateEl.className = `stat-sub ${pnlClass4(totalPnl)}`;
   }
 
   const futPnlEl = document.getElementById("futuresPnl");
   if (futPnlEl) {
     const fs = totalFutPnl >= 0 ? "+" : "";
     futPnlEl.textContent = `${fs}$${Math.round(totalFutPnl).toLocaleString()}`;
-    futPnlEl.className = `stat-value ${totalFutPnl >= 0 ? "val-up" : "val-down"}`;
+    futPnlEl.className = `stat-value ${pnlClass4(totalFutPnl)}`;
   }
 
   // 3. 已實現紀錄
@@ -1049,7 +1063,7 @@ function renderAll() {
       realizedList.forEach(r => {
         sumRealizedTwd += r.pnlTwd;
         const isProfit = r.pnlTwd >= 0;
-        const colorClass = isProfit ? "val-up" : "val-down";
+        const colorClass = pnlClass4(r.pnlTwd);
         const sign = isProfit ? "+" : "";
 
         const tr = document.createElement("tr");
@@ -1060,9 +1074,9 @@ function renderAll() {
           <td>$${r.cost.toFixed(2)}</td>
           <td>$${r.sellPrice.toFixed(2)}</td>
           <td>${r.qty}${r.market === "FUT" ? " 口" : ""}</td>
-          <td class="${colorClass}">${sign}$${r.pnlOrig.toFixed(2)}</td>
+          <td class="${pnlClass4(r.pnlOrig)}">${r.pnlOrig>=0?"+":""}$${r.pnlOrig.toFixed(2)}</td>
           <td class="${colorClass}"><strong>${sign}$${Math.round(r.pnlTwd).toLocaleString()}</strong></td>
-          <td> ${number4(r.netPnlTwd)===null?"未知":money4(r.netPnlTwd)+(r.feeKind==="估算"?" ≈":"")}</td>
+          <td class="${pnlClass4(number4(r.netPnlTwd))}"> ${number4(r.netPnlTwd)===null?"未知":money4(r.netPnlTwd)+(r.feeKind==="估算"?" ≈":"")}</td>
           <td><button style="background:none; border:none; color:var(--red); cursor:pointer; font-size:12px;" onclick="deleteRealized(${Number(r.id)})">刪除</button></td>
         `;
         realizedTbody.appendChild(tr);
@@ -1074,7 +1088,7 @@ function renderAll() {
   if (realizedPnlEl) {
     const realSign = sumRealizedTwd >= 0 ? "+" : "";
     realizedPnlEl.textContent = `${realSign}$${Math.round(sumRealizedTwd).toLocaleString()}`;
-    realizedPnlEl.className = `stat-value ${sumRealizedTwd >= 0 ? "val-up" : "val-down"}`;
+    realizedPnlEl.className = `stat-value ${pnlClass4(sumRealizedTwd)}`;
   }
 
   // 跑馬燈
@@ -1205,7 +1219,7 @@ function regularChartVolume(h,v,bars,session){
   for(const b of bars)prices.set(Math.floor(b.time/step)*step,b);
   return [...grouped].sort((a,b)=>a[0]-b[0]).map(([time,value])=>{
     const b=prices.get(time);
-    return {time,value,color:b?(b.close>=b.open?"#a74b57":"#16866f"):"#64748b"};
+    return {time,value,color:b?(b.close>b.open?"#a74b57":b.close<b.open?"#16866f":"#64748b"):"#64748b"};
   });
 }
 // 美股和期貨仍保留原單位。
@@ -1223,7 +1237,7 @@ function formatChartVolume(value,unit){
 function chartVolumeData(h,bars){
   return bars.flatMap(b=>{
     const value=chartVolumeValue(h,b.volume);
-    return value===null?[]:[{time:b.time,value,color:b.close>=b.open?"#a74b57":"#16866f"}];
+    return value===null?[]:[{time:b.time,value,color:b.close>b.open?"#a74b57":b.close<b.open?"#16866f":"#64748b"}];
   });
 }
 function resetChart(){
@@ -1257,7 +1271,7 @@ function resetChart(){
     const b=param.seriesData?.get(v.series);
     const step=step4(v.interval);
     const vol=isTwStock(h)&&!longChart4(v.interval)&&typeof param.time==="number"?v.regularVolumeMap?.get(Math.floor(param.time/step)*step):param.seriesData?.get(v.volume);
-    if(!b){renderChartReadout(v);if(vol)document.getElementById("chartReadout").textContent+=" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit);return;}
+    if(!b){renderChartReadout(v);if(vol)document.getElementById("chartReadout").append(" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit));return;}
     document.getElementById("chartReadout").textContent=`${fmt(param.time)} · ${b.value!=null?"價格 "+b.value.toFixed(2):"開 "+b.open.toFixed(2)+" 高 "+b.high.toFixed(2)+" 低 "+b.low.toFixed(2)+" 收 "+b.close.toFixed(2)}${vol?" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit):" · 成交量 --"}`;
   });
   v.observer=new ResizeObserver(()=>v.chart?.resize(canvas.clientWidth,canvas.clientHeight));v.observer.observe(canvas);
@@ -1315,7 +1329,7 @@ function renderChartReadout(v){
   const p=liveQuotes[h.symbol],prev=livePrev[h.symbol];
   const readout=document.getElementById("chartReadout");
   const status=compactQuoteStatus(h.symbol);
-  readout.textContent=(p>0?`現價 ${p.toFixed(2)}${prev>0?" · "+fmtPct((p-prev)/prev*100):""}`:"現價尚無資料")+(p>0&&status?" · "+status:"");
+  readout.innerHTML=(p>0?`現價 ${p.toFixed(2)}${prev>0?` · <span class="${pnlClass4(p-prev)}">${fmtPct((p-prev)/prev*100)}</span>`:""}`:"現價尚無資料")+(p>0&&status?" · "+esc(status):"");
   readout.title=quoteLabel(h.symbol);
 }
 function updateChartFromSamples(){
@@ -1386,15 +1400,38 @@ function validFx4(){return fxMeta?.price>0&&Date.now()-fxMeta.fetchedAt<86400000
 function ledger4(type,amount,note){portfolioV4.ledger.push({id:uid(),ts:Date.now(),type,amount,note:String(note||"").slice(0,160)});}
 function cash4(){return cashEnabled4()?portfolioV4.openingCash+portfolioV4.ledger.reduce((n,r)=>n+r.amount,0):null;}
 function external4(){return portfolioV4.ledger.filter(r=>["deposit","withdraw","correction"].includes(r.type)).reduce((n,r)=>n+r.amount,0);}
+// 2026-12-22 預設費率；券商收費與交易所費率不同，全部標記估算。
+function defaultTwTax4(h){
+  const type=h.taxClass||"auto", code=codeOf(qsymOf(h)).split("#")[0];
+  if(type==="bondETF")return date4()<="2026-12-31"?0:0.1;
+  if(type==="etf"||(type==="auto"&&/^00[0-9]{2,4}[A-Z]?$/.test(code)))return 0.1;
+  return 0.3;
+}
+function defaultFutFee4(h){
+  const cid=String(h.fkey||h.symbol||"").split(":")[0].toUpperCase();
+  if(["TXF","TX"].includes(cid))return 20;
+  if(["MXF","MTX"].includes(cid))return 12.5;
+  if(cid==="TMF")return 8;
+  return 5; // 一般股票期貨的交易經手費 3+結算費 2；ETF期貨等另行輸入實際費用
+}
 function tradeFee4(h,price,qty,phase,override){
   if(override!==null&&override>=0)return {amount:override,kind:"實際/填報"};
   const f=portfolioV4.fees, notional=price*qty*multOf(h), sell=dirOf(h)>0?phase==="exit":phase==="entry";
-  const a=number4(f[isFut(h)?"futFee":h.market==="US"?"usFee":"twFee"]), b=number4(f[isFut(h)?"futTax":h.market==="US"?"usTax":"twTax"]);
-  if(a===null||a<0||((sell||isFut(h))&&(b===null||b<0)))return {amount:null,kind:"未知"};
-  return {amount:(isFut(h)?a*qty:h.market==="US"?a:notional*a/100)+((sell||isFut(h))?notional*b/100:0),kind:"估算"};
+  const custom=key=>{const n=number4(f[key]);return n!==null&&n>=0?n:null;};
+  let amount;
+  if(isFut(h)){
+    amount=(custom("futFee")??defaultFutFee4(h))*qty+notional*(custom("futTax")??0.002)/100;
+  }else if(h.market==="US"){
+    const regulatory=custom("usTax");
+    // 零佣金是假設，不是普遍標準；自訂賣出費率時覆蓋 SEC+TAF。
+    amount=(custom("usFee")??0)+(sell?(regulatory!==null?notional*regulatory/100:notional*0.00206/100+Math.min(qty*0.000195,9.79)):0);
+  }else{
+    amount=notional*(custom("twFee")??0.1425)/100+(sell?notional*(custom("twTax")??defaultTwTax4(h))/100:0);
+  }
+  return {amount,kind:"估算"};
 }
 function money4(n){return Number.isFinite(n)?"NT$ "+Math.round(n).toLocaleString("zh-TW"):"—";}
-function metric4(label,value){return '<div class="v4-metric"><span>'+esc(label)+'</span><strong>'+esc(value)+'</strong></div>';}
+function metric4(label,value,sign=null){return '<div class="v4-metric"><span>'+esc(label)+'</span><strong'+(sign===null?'':' class="'+pnlClass4(sign)+'"')+'>'+esc(value)+'</strong></div>';}
 function date4(ts=Date.now()){return wallClock("Asia/Taipei",new Date(ts)).date;}
 function dateParse4(s){const m=String(s||"").match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})/);return m?m[1]+"-"+m[2].padStart(2,"0")+"-"+m[3].padStart(2,"0"):"";}
 function valuation4(){
@@ -1461,21 +1498,21 @@ function renderTrade4(){
   const days=Number(el4("tradePeriod").value),cut=days?date4(Date.now()-days*86400000):"",r=realizedList.filter(x=>!cut||dateParse4(x.date)>=cut);
   const all=r.map(x=>number4(x.pnlTwd)).filter(Number.isFinite),net=r.map(x=>number4(x.netPnlTwd)).filter(Number.isFinite),wins=all.filter(x=>x>0),losses=all.filter(x=>x<0),sum=a=>a.reduce((n,x)=>n+x,0);
   const p=perf4(portfolioV4.snapshots),draw=p.at(-1)?.dd;
-  el4("tradeMetrics").innerHTML=[["交易筆數",r.length],["毛損益",money4(sum(all))],["勝率（毛）",all.length?(100*wins.length/all.length).toFixed(1)+"%":"—"],["獲利因子（毛）",losses.length?(sum(wins)/-sum(losses)).toFixed(2):"—"],["平均獲利",wins.length?money4(sum(wins)/wins.length):"—"],["平均虧損",losses.length?money4(sum(losses)/losses.length):"—"],["最大單筆獲利",wins.length?money4(Math.max(...wins)):"—"],["最大回撤（已記錄期間）",Number.isFinite(draw)?draw.toFixed(2)+"%":"—"],["完整費用／匯率資料之淨損益",net.length?money4(sum(net)):"—"]].map(x=>metric4(...x)).join("");
+  el4("tradeMetrics").innerHTML=[["交易筆數",r.length],["毛損益",money4(sum(all)),sum(all)],["勝率（毛）",all.length?(100*wins.length/all.length).toFixed(1)+"%":"—"],["獲利因子（毛）",losses.length?(sum(wins)/-sum(losses)).toFixed(2):"—"],["平均獲利",wins.length?money4(sum(wins)/wins.length):"—",wins.length?1:0],["平均虧損",losses.length?money4(sum(losses)/losses.length):"—",losses.length?-1:0],["最大單筆獲利",wins.length?money4(Math.max(...wins)):"—",wins.length?1:0],["最大回撤（已記錄期間）",Number.isFinite(draw)?draw.toFixed(2)+"%":"—",Number.isFinite(draw)?-draw:0],["完整費用／匯率資料之淨損益",net.length?money4(sum(net)):"—",net.length?sum(net):0]].map(x=>metric4(...x)).join("");
   el4("tradeHint").textContent="毛損益維持舊算法；淨損益僅 "+net.length+"/"+r.length+" 筆具有完整費用及匯率（含估算）資料。勝率按平倉紀錄，回撤為資金流調整日快照估計，非逐筆回撤。";
   const monthly={};for(const x of r){const month=dateParse4(x.date).slice(0,7);if(month)monthly[month]=(monthly[month]||0)+(number4(x.pnlTwd)||0);}
-  const max=Math.max(1,...Object.values(monthly).map(Math.abs));el4("monthlyPnl").innerHTML=Object.entries(monthly).sort((a,b)=>b[0].localeCompare(a[0])).map(([m,v])=>'<div class="v4-month"><span>'+esc(m)+'</span><div class="bar"><i style="width:'+Math.abs(v)/max*100+'%;background:'+(v>=0?"#f87171":"#34d399")+'"></i></div><b>'+money4(v)+'</b></div>').join("")||"尚無交易紀錄";
+  const max=Math.max(1,...Object.values(monthly).map(Math.abs));el4("monthlyPnl").innerHTML=Object.entries(monthly).sort((a,b)=>b[0].localeCompare(a[0])).map(([m,v])=>'<div class="v4-month"><span>'+esc(m)+'</span><div class="bar"><i style="width:'+Math.abs(v)/max*100+'%;background:'+(v>0?"#ff4d4d":v<0?"#00e676":"#94a3b8")+'"></i></div><b class="'+pnlClass4(v)+'">'+money4(v)+'</b></div>').join("")||"尚無交易紀錄";
 }
 function renderWatch4(){
   const rows=portfolioV4.watchlist.slice(),sort=el4("watchSort").value,change=h=>liveQuotes[h.symbol]>0&&livePrev[h.symbol]>0?(liveQuotes[h.symbol]/livePrev[h.symbol]-1)*100:null,vol=h=>isTwStock(h)?regularLotsStore[qsymOf(h)]?.total??null:marketDetails[h.symbol]?.volume??null;
   rows.sort((a,b)=>sort==="change"?(change(b)??-Infinity)-(change(a)??-Infinity):sort==="volume"?a.market.localeCompare(b.market)||(vol(b)??-1)-(vol(a)??-1):sort==="group"?String(a.group||"").localeCompare(String(b.group||"")):String(a.name||a.qsym).localeCompare(String(b.name||b.qsym)));
-  const html=rows.map(h=>'<tr><td>'+esc(h.group||"未分類")+'</td><td>'+esc(h.name||h.qsym)+' · '+esc(h.qsym)+'</td><td title="'+esc(quoteLabel(h.symbol))+'">'+(liveQuotes[h.symbol]>0?liveQuotes[h.symbol].toFixed(2):"—")+' '+esc(compactQuoteStatus(h.symbol)||"")+'</td><td>'+(change(h)===null?"—":fmtPct(change(h)))+'</td><td>'+(vol(h)===null?"—":vol(h).toLocaleString()+" "+chartVolumeUnit(h))+'</td><td><button data-watch-chart="'+esc(h.symbol)+'" class="btn-primary">走勢</button> <button data-watch-remove="'+esc(h.symbol)+'">刪除</button></td></tr>').join("")||'<tr><td colspan="6">尚無自選股</td></tr>';
+  const html=rows.map(h=>'<tr><td>'+esc(h.group||"未分類")+'</td><td>'+esc(h.name||h.qsym)+' · '+esc(h.qsym)+'</td><td title="'+esc(quoteLabel(h.symbol))+'">'+(liveQuotes[h.symbol]>0?liveQuotes[h.symbol].toFixed(2):"—")+' '+esc(compactQuoteStatus(h.symbol)||"")+'</td><td class="'+pnlClass4(change(h))+'">'+(change(h)===null?"—":fmtPct(change(h)))+'</td><td>'+(vol(h)===null?"—":vol(h).toLocaleString()+" "+chartVolumeUnit(h))+'</td><td><button data-watch-chart="'+esc(h.symbol)+'" class="btn-primary">走勢</button> <button data-watch-remove="'+esc(h.symbol)+'">刪除</button></td></tr>').join("")||'<tr><td colspan="6">尚無自選股</td></tr>';
   const node=el4("watchRows");if(node.dataset.html!==html){node.dataset.html=html;node.innerHTML=html;}
 }
 function renderPortfolio4(){
   if(!el4("portfolioPanel"))return;
   const v=valuation4(),r=portfolioV4.snapshots,last=r.at(-1),today=date4(),day=new Date(today+"T12:00:00+08:00"),monday=new Date(day.getTime()-((day.getUTCDay()+6)%7)*86400000),eq=v.missing||portfolioV4.cashIncomplete?null:v.equity;
-  el4("portfolioMetrics").innerHTML=[["估算總資產",money4(eq)],["股票多單市值",money4(v.missing?null:v.long)],["現金及保證金本金",money4(v.cash)],["空單／期貨未實現（毛）",money4(v.missing?null:v.derivative)],["日損益",money4(periodPnl4(r,today))],["本週損益",money4(periodPnl4(r,date4(monday.getTime())))],["本月損益",money4(periodPnl4(r,today.slice(0,7)+"-01"))],["今年損益",money4(periodPnl4(r,today.slice(0,4)+"-01-01"))],["累計淨入金／出金",money4(external4())]].map(x=>metric4(...x)).join("");
+  el4("portfolioMetrics").innerHTML=[["估算總資產",money4(eq)],["股票多單市值",money4(v.missing?null:v.long)],["現金及保證金本金",money4(v.cash)],["空單／期貨未實現（毛）",money4(v.missing?null:v.derivative),v.missing?0:v.derivative],["日損益",money4(periodPnl4(r,today)),periodPnl4(r,today)??0],["本週損益",money4(periodPnl4(r,date4(monday.getTime()))),periodPnl4(r,date4(monday.getTime()))??0],["本月損益",money4(periodPnl4(r,today.slice(0,7)+"-01")),periodPnl4(r,today.slice(0,7)+"-01")??0],["今年損益",money4(periodPnl4(r,today.slice(0,4)+"-01-01")),periodPnl4(r,today.slice(0,4)+"-01-01")??0],["累計淨入金／出金",money4(external4())]].map(x=>metric4(...x)).join("");
   el4("portfolioHint").textContent=(!cashEnabled4()?"尚未設定起始現金，不會產生虛構總資產或歷史績效。":portfolioV4.cashIncomplete?"現金記帳有缺項；核對券商餘額後按現金更正並確認完整。":v.missing?"有 "+v.missing+" 檔缺可靠報價或匯率，暫不計總資產。":"總資產為現金本金＋股票多單市值＋空單／期貨未實現毛損益，"+(v.delayed?"含延遲或近期成交價。":"依目前可取得成交價估算。"))+" 期貨保證金、未扣未來平倉費及非台幣現金匯率風險不會自動推估。";
   const period=Number(el4("equityPeriod").value),cut=period?date4(Date.now()-period*86400000):"",shown=r.filter(x=>!cut||x.date>=cut);
   draw4(el4("equityCanvas"),[{color:colors4[0],points:shown.map(x=>({time:x.ts,value:x.equity}))}]);
@@ -1499,21 +1536,113 @@ function renderBenchmark4(){
 }
 function syncV4Inputs(){
   if(!el4("cashStartForm"))return;
-  el4("openingCash").value=portfolioV4.openingCash??"";el4("openingCash").disabled=cashEnabled4();el4("cashStartForm").querySelector("button").disabled=cashEnabled4();
+  el4("openingCash").value=portfolioV4.openingCash??"";el4("openingCash").disabled=cashEnabled4();el4("cashStartForm").querySelector('button[type="submit"]').hidden=cashEnabled4();
+  el4("editOpeningCash").hidden=!cashEnabled4();el4("resetAssetTracking").hidden=!cashEnabled4();
   for(const input of el4("feeForm").querySelectorAll("input"))input.value=portfolioV4.fees[input.name]??"";
 }
 function editIndustry4(symbol){const h=holdings.find(x=>x.symbol===symbol);if(!h||!accountLoaded)return;const value=prompt("產業分類（可自行輸入）",h.industry||"");if(value!==null){h.industry=value.trim().slice(0,60);saveAndSync(false,true);}}
 window.editIndustry4=editIndustry4;
+// 自選股代號查詢：與新增持股共用 Worker lookup API，獨立管理查詢狀態。
+function setupWatchLookup4(guard){
+  const form=el4("watchForm"),symbol=el4("watchSymbol"),name=el4("watchName"),market=el4("watchMarket"),hint=el4("watchLookupHint"),submit=form.querySelector('button[type="submit"]');
+  const initial="輸入台股或美股代號，自動帶入名稱及市場；查不到仍可手動新增。";
+  let timer=null,controller=null,seq=0,autoName=false,active=null,last=null,lastCode="";
+  const code=()=>symbol.value.trim().toUpperCase();
+  const normalize=s=>String(s||"").toUpperCase().replace(/\.(TW|TWO)$/,"");
+  function cancel(){clearTimeout(timer);controller?.abort();controller=null;active=null;seq++;}
+  function lookup(){
+    const q=code();
+    if(!q||!(/^[A-Z0-9.^=+-]{1,24}$/.test(q)))return Promise.resolve(null);
+    if(active?.code===q&&active.generation===accountGeneration)return active.promise;
+    if(last?.code===q&&Date.now()-last.at<(last.hit?300000:12000))return Promise.resolve(last.hit);
+    cancel();
+    const revision=seq,ctrl=new AbortController(),generation=accountGeneration;controller=ctrl;
+    hint.textContent="正在查詢股票名稱…";
+    const deadline=setTimeout(()=>ctrl.abort(),6000);
+    const promise=(async()=>{
+      let hit=null;
+      try{
+        const res=await fetch(WORKER_URL+"?action=lookup&q="+encodeURIComponent(q),{signal:ctrl.signal});
+        if(res.ok){const data=await res.json();
+          const matches=Array.isArray(data.matches)?data.matches:[];
+          hit=matches.find(m=>m&&["TW","TWO","US"].includes(m.market)&&normalize(m.symbol)===normalize(q)&&(!/\.(TW|TWO)$/.test(q)||m.market===(q.endsWith(".TWO")?"TWO":"TW")))||null;
+        }
+      }catch{}finally{clearTimeout(deadline);}
+      if(revision!==seq||q!==code()||generation!==accountGeneration)return null;
+      active=null;controller=null;last={code:q,hit,at:Date.now()};
+      if(hit){
+        if(!name.value.trim()||autoName){name.value=hit.name||normalize(hit.symbol);autoName=true;}
+        market.value=hit.market;
+        hint.textContent="已找到："+(hit.name||hit.symbol)+"（"+(hit.market==="TW"?"上市":hit.market==="TWO"?"上櫃":"美股")+"）";
+      }else{hint.textContent="暫時查不到此代號，請確認代號或手動選擇市場、輸入名稱。";}
+      return hit;
+    })();
+    active={code:q,promise,generation};
+    return promise;
+  }
+  symbol.addEventListener("input",()=>{
+    cancel();const q=code();
+    if(q!==lastCode){last=null;if(autoName){name.value="";autoName=false;}lastCode=q;
+      if(q.endsWith(".TWO"))market.value="TWO";else if(q.endsWith(".TW")||/^\d{4,6}[A-Z]?$/.test(q))market.value="TW";else if(/^[A-Z]/.test(q))market.value="US";
+    }
+    if(!q){hint.textContent=initial;return;}
+    // 數字台股代號打到四位再查；美股代號停止輸入 600ms 再查。
+    if(/^\d{1,3}$/.test(q)){hint.textContent=initial;return;}
+    timer=setTimeout(lookup,600);
+  });
+  symbol.addEventListener("change",()=>{clearTimeout(timer);lookup();});
+  name.addEventListener("input",()=>{autoName=false;});
+  form.onsubmit=async e=>{
+    e.preventDefault();if(!guard()||submit.disabled)return;
+    const q=code(),generation=accountGeneration;
+    if(!/^[A-Z0-9.^=+-]{1,24}$/.test(q)){alert("請輸入有效股票代號");return;}
+    clearTimeout(timer);submit.disabled=true;
+    try{
+      const hit=await lookup();
+      if(q!==code()||generation!==accountGeneration||!accountLoaded)return;
+      const m=hit?.market||market.value;
+      const qsym=buildSymbol(hit?.symbol||q,m);
+      if(!/^[A-Z0-9.^=+-]{1,24}$/.test(qsym)||portfolioV4.watchlist.some(x=>x.qsym===qsym)||portfolioV4.watchlist.length>=40){alert("代號無效、重複或已達40檔");return;}
+      portfolioV4.watchlist.push({symbol:"W:"+qsym,qsym,market:m,name:(name.value.trim()||hit?.name||normalize(qsym)).slice(0,60),group:el4("watchGroup").value.trim().slice(0,40),lots:[]});
+      cancel();form.reset();last=null;lastCode="";autoName=false;hint.textContent=initial;
+      for(const state of Object.values(pollStates))state.next=0;
+      await saveAndSync();
+    }finally{submit.disabled=false;}
+  };
+}
+
+function changeOpeningCash42(n){
+  if(!cashEnabled4()||!Number.isFinite(n))return false;
+  const delta=n-portfolioV4.openingCash;
+  portfolioV4.openingCash=n;
+  portfolioV4.snapshots=portfolioV4.snapshots.map(r=>({...r,equity:r.equity+delta}));
+  return true;
+}
+function resetTracking42(){
+  portfolioV4.openingCash=null;portfolioV4.ledger=[];portfolioV4.snapshots=[];portfolioV4.cashIncomplete=false;
+  benchmarkData=null;nextCapture4=0;
+}
 function setupV4(){
   const guard=()=>{if(accountLoaded)return true;alert("請先成功載入帳號資料。");return false;};
   el4("portfolioSettingsToggle").onclick=()=>{el4("portfolioSettings").open=!el4("portfolioSettings").open;};
   el4("captureSnapshot").onclick=()=>snapshot4(true);
   for(const id of ["equityPeriod","allocationMode","tradePeriod","watchSort"])el4(id).onchange=renderPortfolio4;
   el4("cashStartForm").onsubmit=e=>{e.preventDefault();if(!guard()||cashEnabled4())return;const n=number4(el4("openingCash").value);if(n===null)return;if(!confirm("確認起始現金及保證金本金不含持股市值與未實現損益？"))return;portfolioV4.openingCash=n;syncV4Inputs();saveAndSync(false,true);};
+  el4("editOpeningCash").onclick=()=>{if(!guard()||!cashEnabled4())return;
+    const raw=prompt("輸入正確的原始起始現金及保證金本金（NTD），不是今天的現金餘額",portfolioV4.openingCash);
+    const n=number4(raw);if(n===null)return;const delta=n-portfolioV4.openingCash;if(!delta)return;
+    if(!confirm("確定修改原始起始金額？現金及所有已記錄資產快照會同步調整 "+money4(delta)+"；歷史報酬率會重新計算，原本的入出金及交易紀錄不變。實際新增資金請改用入金。"))return;
+    changeOpeningCash42(n);syncV4Inputs();saveAndSync(false,true);
+  };
+  el4("resetAssetTracking").onclick=()=>{if(!guard()||!cashEnabled4())return;
+    if(!confirm("重設資產追蹤會永久清除起始現金、現金流水帳（包含入出金／股利／費用）及資產快照。持股、分批、已實現交易、自選股與費率設定仍保留。確定重設？"))return;
+    if(prompt("請輸入 RESET 確認清除資產追蹤紀錄")!=="RESET")return;
+    resetTracking42();el4("benchmarkCanvas").hidden=true;el4("benchmarkStatus").textContent="";syncV4Inputs();saveAndSync(false,true);
+  };
   el4("cashFlowForm").onsubmit=e=>{e.preventDefault();if(!guard()||!cashEnabled4()){alert("請先設定起始現金");return;}const type=el4("cashFlowType").value,n=number4(el4("cashFlowAmount").value);if(n===null||(type!=="correction"&&n<=0)){alert("金額無效");return;}ledger4(type,["withdraw","expense"].includes(type)?-n:n,el4("cashFlowNote").value);if(type==="correction"&&portfolioV4.cashIncomplete&&confirm("是否確認目前現金本金已與券商核對，且所有缺漏均已補齊？"))portfolioV4.cashIncomplete=false;e.target.reset();saveAndSync(false,true);};
   el4("feeForm").onsubmit=e=>{e.preventDefault();if(!guard())return;for(const input of e.target.querySelectorAll("input"))portfolioV4.fees[input.name]=number4(input.value);saveAndSync(false,true);};
   el4("stockDividendBtn").onclick=()=>{if(!guard())return;const code=prompt("請輸入已有多單代號，例如 2330.TW");if(!code)return;const h=holdings.find(x=>!isFut(x)&&dirOf(x)>0&&(x.symbol===code.toUpperCase()||codeOf(x.symbol)===code.toUpperCase()));if(!h){alert("找不到多單");return;}const n=number4(prompt("實際入帳股票股利股數（不是張數）"));if(!(n>0))return;h.lots.push({id:uid(),cost:0,qty:n,date:todayStr(),feeOrig:0,entryRate:h.market==="US"?validFx4():1,feeKind:"實際/填報"});saveAndSync();};
-  el4("watchForm").onsubmit=e=>{e.preventDefault();if(!guard())return;const market=el4("watchMarket").value,qsym=buildSymbol(el4("watchSymbol").value.trim().toUpperCase(),market);if(!/^[A-Z0-9.^=+-]{1,24}$/.test(qsym)||portfolioV4.watchlist.some(x=>x.qsym===qsym)||portfolioV4.watchlist.length>=40){alert("代號無效、重複或已達40檔");return;}portfolioV4.watchlist.push({symbol:"W:"+qsym,qsym,market,name:el4("watchName").value.trim().slice(0,60),group:el4("watchGroup").value.trim().slice(0,40),lots:[]});e.target.reset();for(const s of Object.values(pollStates))s.next=0;saveAndSync();};
+  setupWatchLookup4(guard);
   el4("watchRows").onclick=e=>{const c=e.target.closest("[data-watch-chart]"),d=e.target.closest("[data-watch-remove]");if(c)openChart(c.dataset.watchChart);if(d&&guard()&&confirm("移除自選股？")){portfolioV4.watchlist=portfolioV4.watchlist.filter(x=>x.symbol!==d.dataset.watchRemove);saveAndSync(false,true);}};
   el4("benchmarkBtn").onclick=async()=>{const btn=el4("benchmarkBtn");if(portfolioV4.snapshots.length<2){el4("benchmarkStatus").textContent="至少需要兩個不同日期的有效資產快照。";return;}const gen=accountGeneration;btn.disabled=true;try{const rows=await Promise.all(["^TWII","^GSPC"].map(async symbol=>{try{const p=new URLSearchParams({action:"history",symbol,interval:"1d"}),r=await fetch(WORKER_URL+"?"+p,{signal:AbortSignal.timeout(35000)});return r.ok?await r.json():null;}catch{return null;}}));if(gen===accountGeneration){benchmarkData=rows;renderBenchmark4();}}finally{btn.disabled=false;}};
   for(const id of ["chartOverlay","chartOsc"])el4(id).onchange=updateChartFromSamples;
