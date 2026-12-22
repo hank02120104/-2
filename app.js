@@ -1240,7 +1240,9 @@ function recordRegularLots(symbol,total,ms){
 }
 function isTwStock(h){return h.market==="TW"||h.market==="TWO";}
 function regularChartVolume(h,v,bars,session){
-  if(longChart4(v.interval))return []; // 日成交資訊未能分離一般交易，不把混合日成交量冒稱整股。
+  // 歷史日／週／月 K 的 volume 來自日成交資訊（股數或已換算為股數），
+  // 它不是整股專用口徑；使用既有歷史資料，另以明確標籤區別，不取零股市場 API。
+  if(longChart4(v.interval))return chartVolumeData(h,bars);
   const r=regularLotsStore[qsymOf(h)];
   if(!r||r.day!==session)return [];
   const step=step4(v.interval), grouped=new Map();
@@ -1276,7 +1278,7 @@ function chartVolumeData(h,bars){
 }
 function resetChart(){
   const v=chartView;if(!v || !window.LightweightCharts)return;
-  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];v.indicatorSeries=new Map();v.indicatorValues=[];v.hoverTime=null;v.barByTime=new Map();v.volumeByTime=new Map();v.volumeSubActive=null;v.volumeBucketStep=null;v.signature=null;
+  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];v.indicatorSeries=new Map();v.indicatorValues=[];v.hoverTime=null;v.barByTime=new Map();v.volumeByTime=new Map();v.volumeSubActive=null;v.volumeBucketStep=null;v.volumeScope="";v.signature=null;
   v.observer?.disconnect();v.chart?.remove();
   const canvas=document.getElementById("chartCanvas");
   canvas.classList.toggle("has-osc",el4("chartOsc").value==="volume"||(v.interval!=="line"&&el4("chartOsc").value!=="none"));
@@ -1384,11 +1386,13 @@ function updateChartFromSamples(){
   v.regularVolumeMap=new Map(volumeBars.map(b=>[b.time,b]));
   v.volumeByTime=v.regularVolumeMap;v.barByTime=new Map(bars.map(b=>[b.time,b]));
   v.volumeBucketStep=isTwStock(h)&&!longChart4(v.interval)?step4(v.interval):null;
+  v.volumeScope=isTwStock(h)?(longChart4(v.interval)?(v.history?.source==="Yahoo Finance"?"Yahoo 歷史成交量（非整股專用）":"歷史日成交資訊（非整股專用）"):"一般整股成交量"):"成交量";
   const signature=JSON.stringify([bars,prev,cost,volumeBars,el4("chartOverlay").value,el4("chartOsc").value]);
   if(v.signature!==signature || v.fit){
     v.signature=signature;
     v.series.setData(bars.map(b=>v.interval==="line"?{time:b.time,value:b.close}:{time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));
     v.volume.setData(volumeBars);
+    v.volume.applyOptions({title:v.volumeScope+"（"+v.volumeUnit+"）"});
     let weighted=0,volume=0;
     const average=[];
     if(["line","1m","5m"].includes(v.interval)){
@@ -1417,10 +1421,10 @@ function updateChartFromSamples(){
   const note=isFut(h)?"指定月份合約 · 本機實際輪詢快照（非完整逐筆行情）；未開網頁期間無資料；成交量為相鄰快照累計量增量（部分區間），無日 K":
     `歷史資料：${v.history?.source||"尚未取得"}（可能延遲）；1/5 分 K 與分時可補輪詢快照；15/30/60 分及長週期以歷史資料為主。快照 K 棒非完整 OHLC。`;
   const regular=isTwStock(h)?regularLotsStore[qsymOf(h)]:null;
-  const regularNote=isTwStock(h)?(longChart4(v.interval)?"；日成交資料未能分離整股，成交量留空":
+  const regularNote=isTwStock(h)?(longChart4(v.interval)?"；歷史成交量由既有日／週／月行情取得，換算為張；未分離各交易型態，非整股專用，無資料留空":
     "；整股量取自證交所一般交易累計量差額，跨分鐘歸入後筆，未觀測區間留空"+(regular?.day===session?"；最新整股累計 "+regular.total.toLocaleString("zh-TW")+" 張":"")):"";
   document.getElementById("chartStatus").textContent=(session?`資料交易日 ${session} · `:"尚無走勢資料 · ")+note+regularNote+" · "+(h.market==="US"?"美東時間":"台北時間")+(v.historyError?" · "+v.historyError:"");
-  document.getElementById("chartLegend").textContent=(isTwStock(h)?"一般整股成交量（張）":"成交量單位："+chartVolumeUnit(h))+"　藍線：個人成本　灰線：昨收／參考　金線：成交量加權近似均價（有可用成交量才顯示）";
+  document.getElementById("chartLegend").textContent=(v.volumeScope+"（"+chartVolumeUnit(h)+"）")+"　藍線：個人成本　灰線：昨收／參考　金線：成交量加權近似均價（有可用成交量才顯示）";
 }
 
 // ---------- V4 資產、交易成本及績效 ----------
@@ -1731,8 +1735,8 @@ function renderIndicatorValues4(v){
       const recent=v.volumeByTime?.size?[...v.volumeByTime.values()].at(-1):null;
       const row=t!==null?v.volumeByTime?.get(key):recent;
       const stamp=t!==null?chartTime(t,v.zone,longChart4(v.interval)):recent?"最近可用量 "+chartTime(recent.time,v.zone,longChart4(v.interval)):"尚無成交量資料";
-      target.innerHTML='<span class="chart-indicator-time">'+esc(stamp)+'</span> <span class="chart-indicator-value">成交量 '+(row?esc(formatChartVolume(row.value,v.volumeUnit)):"—")+'</span>';
-      target.title="成交量以原本行情來源為準；台股為一般整股（張），缺資料留空，不使用零股或推估量。";
+      target.innerHTML='<span class="chart-indicator-time">'+esc(stamp)+'</span> <span class="chart-indicator-value">'+esc(v.volumeScope||"成交量")+' '+(row?esc(formatChartVolume(row.value,v.volumeUnit)):"—")+'</span>';
+      target.title="成交量依原行情來源；日／週／月台股成交量不是整股專用口徑，分時仍只使用一般整股量。缺資料留空，不以零股行情或推估量補值。";
       return;
     }
     const lines=(v.indicatorValues||[]).filter(s=>s.pane===pane).map(s=>{
@@ -1768,10 +1772,11 @@ function renderIndicators4(v,bars,volumeBars=[]){
     const key="1:volume:hist";desired.add(key);
     let series=v.indicatorSeries.get(key);
     if(!series){
-      series=v.chart.addSeries(L.HistogramSeries,{title:"成交量（"+v.volumeUnit+"）",priceScaleId:"right",base:0,color:"#64748b",priceLineVisible:false,lastValueVisible:false,priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)}},1);
+      series=v.chart.addSeries(L.HistogramSeries,{title:(v.volumeScope||"成交量")+"（"+v.volumeUnit+"）",priceScaleId:"right",base:0,color:"#64748b",priceLineVisible:false,lastValueVisible:false,priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)}},1);
       v.indicatorSeries.set(key,series);
       series.priceScale().applyOptions({autoScale:true,scaleMargins:{top:.1,bottom:0}});
     }
+    series.applyOptions({title:(v.volumeScope||"成交量")+"（"+v.volumeUnit+"）"});
     series.setData(volumeBars.map(b=>({time:b.time,value:b.value,color:b.color})));
   }
   for(const [pane,items] of [[0,data.main],[1,data.sub]]){
