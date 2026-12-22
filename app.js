@@ -450,6 +450,7 @@ async function switchAccount() {
 
   if(syncInFlight || pendingSync){alert("請先完成目前帳號的雲端同步，再切換帳號。");return;}
   accountGeneration++;
+  for(const key of Object.keys(quoteChecks))delete quoteChecks[key];
   if(chartView) {disposeChart();document.getElementById("quoteDialog").close();}
   currentAccount = newAccount;
   accountLoaded=false;
@@ -634,6 +635,7 @@ function startCountdown(){
     if(document.hidden) return;
     const now=Date.now();
     for(const market of Object.keys(pollStates)) if(now>=pollStates[market].next) pollMarket(market);
+    pollTwBackup();
     if(now>=nextCloud){nextCloud=now+60000;refreshCloud();}
     if(chartView && now>=chartView.nextHistory && !chartView.loading) loadChartHistory();
     const el=document.getElementById("countdownText");
@@ -701,6 +703,42 @@ function deleteStock(symbol) {
 window.deleteStock = deleteStock;
 
 // ---------- 抓取即時價格 ----------
+const quoteChecks=Object.create(null);
+const TW_BACKUP_AFTER=45000, TW_BACKUP_INTERVAL=60000;
+const twBackupState={busy:false,next:new Map(),generation:-1};
+function twBackupNeeded(h,now=Date.now()){
+  const m=liveMeta[h.symbol];
+  return !m?.quoteTime || now-m.quoteTime>=TW_BACKUP_AFTER || !!m.referenceOnly;
+}
+async function pollTwBackup(force=false){
+  if(document.hidden||twBackupState.busy||(!force&&!tradingWindow("TW")))return;
+  const generation=accountGeneration,now=Date.now();
+  if(twBackupState.generation!==generation){twBackupState.generation=generation;twBackupState.next.clear();}
+  const due=[...new Set(holdings.filter(h=>["TW","TWO"].includes(h.market)&&twBackupNeeded(h,now)).map(qsymOf))]
+    .filter(sym=>now>=(twBackupState.next.get(sym)||0));
+  if(!due.length)return;
+  // 一批最多六檔，每檔一分鐘最多查一次，避免 Yahoo 限流。與 MIS 輪詢互不等待。
+  const batch=due.slice(0,6);
+  for(const symbol of batch)twBackupState.next.set(symbol,now+TW_BACKUP_INTERVAL);
+  twBackupState.busy=true;
+  try{
+    const params=new URLSearchParams({action:"quote_backup",symbols:batch.join(","),_:String(now)});
+    const res=await fetch(WORKER_URL+"?"+params,{cache:"no-store",signal:AbortSignal.timeout(8000)});
+    if(!res.ok||generation!==accountGeneration)return;
+    const data=await res.json();
+    if(generation!==accountGeneration)return;
+    let updated=false;
+    for(const q of data.quoteResponse?.result||[]){
+      if(q.source!=="yahoo-delayed"||!q.quoteTime)continue;
+      for(const h of holdings.filter(h=>["TW","TWO"].includes(h.market)&&qsymOf(h)===q.symbol)){
+        quoteChecks[h.symbol]=Date.now();
+        if(applyQuote(h.symbol,q.regularMarketPrice,q.regularMarketPreviousClose,q))updated=true;
+      }
+    }
+    if(updated){renderAll();updateChartFromSamples();}
+  }catch(e){console.warn("台股備援查詢暫不可用",e.message);}
+  finally{twBackupState.busy=false;}
+}
 const pollStates=Object.fromEntries(["TW","US","FUT","FX"].map(k=>[k,{busy:false,next:0,slowAt:Date.now()+3000,failures:0,missing:false}]));
 function marketSymbols(k){
   if(k==="FX") return ["USDTWD=X"]; // 不論持有何種資產，均獨立取得匯率
@@ -724,7 +762,9 @@ function quoteLabel(symbol){
   const time=m.quoteTime?new Date(m.quoteTime).toLocaleString("zh-TW",{timeZone:"Asia/Taipei",hour12:false}):"時間未提供";
   const source=({mis:"證交所",taifex:"期交所","mis-cache":"證交所暫存","mis-prev":"昨收","local-cache":"本機暫存","yahoo":"Yahoo","yahoo-delayed":"Yahoo 延遲",stooq:"Stooq",finmind:"FinMind 日資料"})[m.source]||m.source||"來源不明";
   const status=m.referenceOnly?"參考價":m.delayed?"延遲／未驗證":m.stale||Date.now()-m.quoteTime>60000?"最近成交／非即時":"最新查得報價（非串流）";
-  return `${source} · ${status} · 資料時間 ${time}`;
+  const checked=quoteChecks[symbol];
+  const checkTime=checked?new Date(checked).toLocaleTimeString("zh-TW",{timeZone:"Asia/Taipei",hour12:false}):null;
+  return `${source} · ${status} · 資料時間 ${time}`+(checkTime?" · 最近查詢 "+checkTime:"");
 }
 function compactQuoteStatus(symbol){
   const m=liveMeta[symbol];
@@ -755,7 +795,7 @@ async function pollMarket(k,force=false){
   const symbols=marketSymbols(k), generation=accountGeneration;
   if(!symbols.length){state.next=Date.now()+60000;return;}
   const interval=k==="FX"?60000:tradingWindow(k)?(k==="US"?10000:3000):60000;
-  const slow=k==="FX" || (Date.now()>=state.slowAt && (state.missing || symbols.some(sym=>k==="FUT"?holdings.some(h=>h.fkey===sym&&!liveMeta[h.symbol]?.quoteTime):holdings.some(h=>qsymOf(h)===sym&&!liveMeta[h.symbol]?.quoteTime))));
+  const slow=k==="FX" || (k!=="TW" && Date.now()>=state.slowAt && (state.missing || symbols.some(sym=>k==="FUT"?holdings.some(h=>h.fkey===sym&&!liveMeta[h.symbol]?.quoteTime):holdings.some(h=>qsymOf(h)===sym&&!liveMeta[h.symbol]?.quoteTime))));
   if(slow)state.slowAt=Date.now()+60000;
   state.next=Date.now()+interval;
   const size=k==="TW"?(slow?6:12):k==="FUT"?4:5;
@@ -776,8 +816,9 @@ async function pollMarket(k,force=false){
           const target=k==="FUT"?q.key:q.symbol;
           if(k==="TW" && ["mis","mis-prev","mis-cache"].includes(q.source)) recordRegularLots(target,q.regularLots,q.regularVolumeTime);
           for(const h of holdings.filter(h=>k==="FUT"?isFut(h)&&h.fkey===target:!isFut(h)&&qsymOf(h)===target)){
+            quoteChecks[h.symbol]=Date.now();
             const price=k==="FUT"?q.price:q.regularMarketPrice, prev=k==="FUT"?q.prev:q.regularMarketPreviousClose;
-            if(price>0){successes++;if(q.quoteTime) returned.add(target);applyQuote(h.symbol,price,prev,{...q,referenceOnly:q.referenceOnly||q.source==="mis-prev"||q.source==="finmind"});}
+            if(price>0){successes++;if(q.quoteTime && (k!=="TW" || Date.now()-q.quoteTime<TW_BACKUP_AFTER)) returned.add(target);applyQuote(h.symbol,price,prev,{...q,referenceOnly:q.referenceOnly||q.source==="mis-prev"||q.source==="finmind"});}
           }
         }
         renderAll(); updateChartFromSamples();
@@ -787,8 +828,8 @@ async function pollMarket(k,force=false){
     state.missing=symbols.some(sym=>!returned.has(sym));
     if(successes){state.failures=0;lastFetchAt=Date.now();}
     else state.failures=Math.min(4,state.failures+1);
-    if(state.missing && !slow && Date.now()>=state.slowAt-3000) state.next=Math.min(state.next,Math.max(Date.now()+1000,state.slowAt));
-    else state.next=Math.max(state.next,Date.now()+(state.failures?Math.min(60000,interval*2**state.failures):500));
+    if(k!=="TW" && state.missing && !slow && Date.now()>=state.slowAt-3000) state.next=Math.min(state.next,Math.max(Date.now()+1000,state.slowAt));
+    else state.next=Math.max(state.next,Date.now()+(state.failures?Math.min(k==="TW"&&tradingWindow(k)?15000:60000,interval*2**state.failures):500));
     renderAll();
   })().finally(()=>{state.busy=false;});
   return state.busy;
@@ -796,6 +837,7 @@ async function pollMarket(k,force=false){
 async function fetchData(){
   if(document.hidden)return;
   await Promise.all(Object.keys(pollStates).map(k=>pollMarket(k,true)));
+  pollTwBackup(true);
 }
 
 // ---------- 畫面渲染 ----------
