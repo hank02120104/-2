@@ -1171,6 +1171,7 @@ async function openChart(symbol){
 function disposeChart(){
   const v=chartView;if(!v)return;
   chartView=null;v.abort?.abort();v.observer?.disconnect();v.chart?.remove();
+  document.getElementById("chartCanvas").classList.remove("has-osc");
   document.getElementById("chartCanvas").replaceChildren();
 }
 // 台股只採用 MIS 整股市場累計量差額，從不混入 Yahoo 或零股成交量。
@@ -1242,14 +1243,15 @@ function chartVolumeData(h,bars){
 }
 function resetChart(){
   const v=chartView;if(!v || !window.LightweightCharts)return;
-  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];v.indicatorLines=[];v.signature=null;
+  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];v.indicatorSeries=new Map();v.indicatorValues=[];v.hoverTime=null;v.barByTime=new Map();v.volumeByTime=new Map();v.signature=null;
   v.observer?.disconnect();v.chart?.remove();
   const canvas=document.getElementById("chartCanvas");
+  canvas.classList.toggle("has-osc",v.interval!=="line"&&el4("chartOsc").value!=="none");
   const L=window.LightweightCharts, h=quoteSubjects().find(h=>h.symbol===v.symbol);
   if(!h)return;
   const fmt=t=>chartTime(t,v.zone,longChart4(v.interval));
   v.chart=L.createChart(canvas,{width:canvas.clientWidth,height:canvas.clientHeight,
-    layout:{background:{type:"solid",color:"#101827"},textColor:"#a9b8d0",attributionLogo:true},
+    layout:{background:{type:"solid",color:"#101827"},textColor:"#a9b8d0",attributionLogo:true,panes:{separatorColor:"#34415b",separatorHoverColor:"#59708c",enableResize:true}},
     grid:{vertLines:{color:"#202c40"},horzLines:{color:"#202c40"}},
     localization:{locale:"zh-TW",timeFormatter:fmt},
     timeScale:{timeVisible:!longChart4(v.interval),secondsVisible:false,tickMarkFormatter:fmt,borderColor:"#34415b",minBarSpacing:0.05,rightOffset:2},
@@ -1268,11 +1270,9 @@ function resetChart(){
   v.avg=v.chart.addSeries(L.LineSeries,{color:"#f4c361",lineWidth:1,priceLineVisible:false,lastValueVisible:false});
   v.chart.subscribeCrosshairMove(param=>{
     if(chartView!==v)return;
-    const b=param.seriesData?.get(v.series);
-    const step=step4(v.interval);
-    const vol=isTwStock(h)&&!longChart4(v.interval)&&typeof param.time==="number"?v.regularVolumeMap?.get(Math.floor(param.time/step)*step):param.seriesData?.get(v.volume);
-    if(!b){renderChartReadout(v);if(vol)document.getElementById("chartReadout").append(" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit));return;}
-    document.getElementById("chartReadout").textContent=`${fmt(param.time)} · ${b.value!=null?"價格 "+b.value.toFixed(2):"開 "+b.open.toFixed(2)+" 高 "+b.high.toFixed(2)+" 低 "+b.low.toFixed(2)+" 收 "+b.close.toFixed(2)}${vol?" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit):" · 成交量 --"}`;
+    v.hoverTime=typeof param.time==="number"&&param.point?param.time:null;
+    renderCrosshair4(v,h);
+    renderIndicatorValues4(v);
   });
   v.observer=new ResizeObserver(()=>v.chart?.resize(canvas.clientWidth,canvas.clientHeight));v.observer.observe(canvas);
   updateChartFromSamples();
@@ -1332,6 +1332,13 @@ function renderChartReadout(v){
   readout.innerHTML=(p>0?`現價 ${p.toFixed(2)}${prev>0?` · <span class="${pnlClass4(p-prev)}">${fmtPct((p-prev)/prev*100)}</span>`:""}`:"現價尚無資料")+(p>0&&status?" · "+esc(status):"");
   readout.title=quoteLabel(h.symbol);
 }
+function renderCrosshair4(v,h){
+  const t=v.hoverTime,b=t===null?null:v.barByTime?.get(t);
+  if(!b){renderChartReadout(v);return;}
+  const vol=isTwStock(h)&&!longChart4(v.interval)?v.regularVolumeMap?.get(Math.floor(t/step4(v.interval))*step4(v.interval)):v.volumeByTime?.get(t);
+  const fmt=chartTime(t,v.zone,longChart4(v.interval));
+  el4("chartReadout").textContent=fmt+" · "+(v.interval==="line"?"價格 "+b.close.toFixed(2):"開 "+b.open.toFixed(2)+" 高 "+b.high.toFixed(2)+" 低 "+b.low.toFixed(2)+" 收 "+b.close.toFixed(2))+" · 成交量 "+(vol?formatChartVolume(vol.value,v.volumeUnit):"--");
+}
 function updateChartFromSamples(){
   const v=chartView;if(!v||!v.series)return;
   const h=quoteSubjects().find(h=>h.symbol===v.symbol);if(!h){document.getElementById("quoteDialog").close();return;}
@@ -1342,6 +1349,7 @@ function updateChartFromSamples(){
   else if(v.interval==="line"&&prev>0)v.series.applyOptions({color:(bars.at(-1)?.close||prev)>=prev?"#ff6767":"#00d99a"});
   const volumeBars=isTwStock(h)?regularChartVolume(h,v,bars,session):chartVolumeData(h,bars);
   v.regularVolumeMap=new Map(volumeBars.map(b=>[b.time,b]));
+  v.volumeByTime=v.regularVolumeMap;v.barByTime=new Map(bars.map(b=>[b.time,b]));
   const signature=JSON.stringify([bars,prev,cost,volumeBars,el4("chartOverlay").value,el4("chartOsc").value]);
   if(v.signature!==signature || v.fit){
     v.signature=signature;
@@ -1370,7 +1378,7 @@ function updateChartFromSamples(){
     }
     if(v.fit&&bars.length){v.chart.timeScale().fitContent();v.fit=false;}
   }
-  renderChartReadout(v);
+  renderCrosshair4(v,h);
   renderOrder4(h,bars);
   const note=isFut(h)?"指定月份合約 · 本機實際輪詢快照（非完整逐筆行情）；未開網頁期間無資料；成交量為相鄰快照累計量增量（部分區間），無日 K":
     `歷史資料：${v.history?.source||"尚未取得"}（可能延遲）；1/5 分 K 與分時可補輪詢快照；15/30/60 分及長週期以歷史資料為主。快照 K 棒非完整 OHLC。`;
@@ -1664,16 +1672,57 @@ function indicators4(bars,overlay,osc){
   if(osc==="bias")[6,12,24].forEach((n,i)=>{const ma=sma4(a,n);add(sub,"BIAS"+n,ma.map((v,i)=>v===null?null:(a[i]/v-1)*100),colors4[i]);});
   return {main,sub};
 }
+// Main and oscillator series share one native Lightweight Charts time scale.
+// Update existing series instead of recreating them on each quote, so the view does not jump.
+function renderIndicatorValues4(v){
+  const panel=el4("indicatorPanel");
+  if(panel.hidden)return;
+  const target=el4("indicatorValues");
+  if(v.interval==="line"){target.textContent="請切換至 K 線週期計算技術指標。";return;}
+  const hovered=v.hoverTime!==null&&v.barByTime?.has(v.hoverTime);
+  const lines=(v.indicatorValues||[]).map(s=>{
+    const value=hovered?s.byTime.get(v.hoverTime):s.latest;
+    return s.name+" "+(Number.isFinite(value)?value.toFixed(2):"資料不足");
+  });
+  target.textContent=(hovered?chartTime(v.hoverTime,v.zone,longChart4(v.interval)):"最新 K 棒")+" · "+lines.join("　")+"；週期以 K 棒數計。"+(v.indicatorSampled?"含輪詢快照 K 棒（不完整）。":"依取得的歷史行情計算。");
+}
 function renderIndicators4(v,bars){
-  for(const s of v.indicatorLines||[])v.chart.removeSeries(s);v.indicatorLines=[];
-  const overlay=el4("chartOverlay").value,osc=el4("chartOsc").value,active=overlay!=="none"||osc!=="none";
-  el4("indicatorPanel").hidden=!active;if(!active)return;
-  if(v.interval==="line"){el4("indicatorValues").textContent="請切換至 K 線週期計算技術指標。";draw4(el4("indicatorCanvas"),[]);return;}
-  const data=indicators4(bars,overlay,osc),L=window.LightweightCharts,notes=[];
-  for(const s of data.main){const pts=s.points.filter(p=>Number.isFinite(p.value));if(pts.length){const line=v.chart.addSeries(L.LineSeries,{color:s.color,lineWidth:1,title:s.name,priceLineVisible:false,lastValueVisible:false});line.setData(pts);v.indicatorLines.push(line);notes.push(s.name+" "+pts.at(-1).value.toFixed(2));}else notes.push(s.name+" 資料不足");}
-  for(const s of data.sub){const last=s.points.filter(p=>Number.isFinite(p.value)).at(-1);notes.push(s.name+" "+(last?last.value.toFixed(2):"資料不足"));}
-  el4("indicatorCanvas").hidden=osc==="none";if(osc!=="none")draw4(el4("indicatorCanvas"),data.sub.map(s=>({...s,points:s.points.map(p=>({...p,time:p.time*1000}))})));
-  el4("indicatorValues").textContent=notes.join("　")+"；週期以 K 棒數計。"+(bars.some(b=>b.sampled)?"含輪詢快照 K 棒（不完整）。":"依取得的歷史行情計算。");
+  const overlay=el4("chartOverlay").value,osc=el4("chartOsc").value,active=overlay!=="none"||osc!=="none",showSub=v.interval!=="line"&&osc!=="none";
+  el4("indicatorPanel").hidden=!active;
+  const canvas=el4("chartCanvas"),wasSub=v.chart.panes().length>1;
+  canvas.classList.toggle("has-osc",showSub);
+  // Resize now that the container changed, before assigning the initial pane height.
+  if(wasSub!==showSub)v.chart.resize(canvas.clientWidth,canvas.clientHeight);
+  const data=active&&v.interval!=="line"?indicators4(bars,overlay,osc):{main:[],sub:[]};
+  const L=window.LightweightCharts,desired=new Set();
+  v.indicatorSeries=v.indicatorSeries||new Map();
+  v.indicatorValues=[];v.indicatorSampled=bars.some(b=>b.sampled);
+  for(const [pane,items] of [[0,data.main],[1,data.sub]]){
+    for(const s of items){
+      const histogram=pane===1&&osc==="macd"&&s.name==="柱值";
+      const key=pane+":"+s.name+":"+(histogram?"hist":"line");desired.add(key);
+      let series=v.indicatorSeries.get(key);
+      if(!series){
+        series=v.chart.addSeries(histogram?L.HistogramSeries:L.LineSeries,{
+          color:s.color,title:s.name,priceScaleId:"right",priceLineVisible:false,lastValueVisible:false,
+          ...(histogram?{base:0}:{lineWidth:1,crosshairMarkerVisible:true}),
+          ...(pane===1?{priceFormat:{type:"price",precision:2,minMove:0.01}}:{})
+        },pane);
+        v.indicatorSeries.set(key,series);
+        if(pane===1)series.priceScale().applyOptions({autoScale:true,scaleMargins:{top:.12,bottom:.12}});
+      }
+      // Whitespace points keep the missing warm-up period blank, not zero or interpolated.
+      const points=s.points.map(p=>Number.isFinite(p.value)?{time:p.time,value:p.value,...(histogram?{color:p.value>0?"#ff6767":p.value<0?"#00d99a":"#64748b"}:{})}:{time:p.time});
+      series.setData(points);
+      v.indicatorValues.push({name:s.name,byTime:new Map(s.points.map(p=>[p.time,p.value])),latest:s.points.at(-1)?.value});
+    }
+  }
+  // Add replacements before removing old ones. This keeps the subpane and its manually resized height.
+  for(const [key,series] of v.indicatorSeries)if(!desired.has(key)){v.chart.removeSeries(series);v.indicatorSeries.delete(key);}
+  if(showSub&&!wasSub){
+    const pane=v.chart.panes()[1];if(pane)pane.setHeight(Math.max(90,Math.round(canvas.clientHeight*.30)));
+  }
+  renderIndicatorValues4(v);
 }
 function renderOrder4(h,bars){
   if(el4("orderPanel").hidden)return;const d=marketDetails[h.symbol],p=liveQuotes[h.symbol],prev=livePrev[h.symbol],regular=regularLotsStore[qsymOf(h)];
