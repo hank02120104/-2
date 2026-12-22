@@ -1192,7 +1192,7 @@ async function openChart(symbol){
   const pref=chartPreferenceFor44(isFut(h));
   for(const o of select.options)o.disabled=isFut(h)&&longChart4(o.value);
   select.value=pref.interval;
-  document.getElementById("chartOverlay").value=pref.overlay;document.getElementById("chartOsc").value=pref.osc;document.getElementById("indicatorPanel").hidden=true;document.getElementById("orderPanel").hidden=true;
+  document.getElementById("chartOverlay").value=pref.overlay;document.getElementById("chartOsc").value=pref.osc;document.getElementById("indicatorPanel").hidden=true;el4("chartMainValues").hidden=true;el4("chartMainValues").textContent="";el4("indicatorValues").textContent="";document.getElementById("orderPanel").hidden=true;
   chartView={symbol,interval:pref.interval,history:null,nextHistory:Infinity,loading:false,zone:h.market==="US"?"America/New_York":"Asia/Taipei",serial:0,fit:true};
   document.getElementById("chartReadout").textContent="載入中…";
   document.getElementById("chartStatus").textContent="正在載入圖表";
@@ -1712,20 +1712,29 @@ function indicators4(bars,overlay,osc){
 // Main and oscillator series share one native Lightweight Charts time scale.
 // Update existing series instead of recreating them on each quote, so the view does not jump.
 function renderIndicatorValues4(v){
-  const panel=el4("indicatorPanel");
-  if(panel.hidden)return;
-  const target=el4("indicatorValues");
-  if(v.interval==="line"){target.textContent="請切換至 K 線週期計算技術指標。";return;}
+  const main=el4("chartMainValues"),panel=el4("indicatorPanel"),sub=el4("indicatorValues");
+  main.hidden=el4("chartOverlay").value==="none";panel.hidden=el4("chartOsc").value==="none";
+  if(v.interval==="line"){
+    const note="請切換至 K 線週期計算技術指標。";
+    main.textContent=main.hidden?"":note;sub.textContent=panel.hidden?"":note;return;
+  }
   const hovered=v.hoverTime!==null&&v.barByTime?.has(v.hoverTime);
-  const lines=(v.indicatorValues||[]).map(s=>{
-    const value=hovered?s.byTime.get(v.hoverTime):s.latest;
-    return s.name+" "+(Number.isFinite(value)?value.toFixed(2):"資料不足");
-  });
-  target.textContent=(hovered?chartTime(v.hoverTime,v.zone,longChart4(v.interval)):"最新 K 棒")+" · "+lines.join("　")+"；週期以 K 棒數計。"+(v.indicatorSampled?"含輪詢快照 K 棒（不完整）。":"依取得的歷史行情計算。");
+  function renderLegend(target,pane,hidden){
+    if(hidden){target.textContent="";return;}
+    const lines=(v.indicatorValues||[]).filter(s=>s.pane===pane).map(s=>{
+      const value=hovered?s.byTime.get(v.hoverTime):s.latest;
+      const color=/^#[0-9a-f]{6}$/i.test(s.color)?s.color:"#a9b8d0";
+      return '<span class="chart-indicator-value" style="color:'+color+'">'+esc(s.name)+' '+(Number.isFinite(value)?value.toFixed(2):"—")+'</span>';
+    });
+    const stamp=hovered?chartTime(v.hoverTime,v.zone,longChart4(v.interval)):"最新 K 棒";
+    target.innerHTML='<span class="chart-indicator-time">'+esc(stamp)+'</span> '+lines.join(" ")+(pane===1?'<span class="chart-indicator-time">'+(v.indicatorSampled?"含輪詢快照（不完整）":"")+'</span>':"");
+    target.title="指標依 K 線歷史資料計算；— 代表資料不足。"+(v.indicatorSampled?"含不完整輪詢快照。":"");
+  }
+  renderLegend(main,0,main.hidden);renderLegend(sub,1,panel.hidden);
 }
 function renderIndicators4(v,bars){
   const overlay=el4("chartOverlay").value,osc=el4("chartOsc").value,active=overlay!=="none"||osc!=="none",showSub=v.interval!=="line"&&osc!=="none";
-  el4("indicatorPanel").hidden=!active;
+  el4("indicatorPanel").hidden=osc==="none";el4("chartMainValues").hidden=overlay==="none";
   const canvas=el4("chartCanvas"),wasSub=v.chart.panes().length>1;
   canvas.classList.toggle("has-osc",showSub);
   // Resize now that the container changed, before assigning the initial pane height.
@@ -1741,7 +1750,7 @@ function renderIndicators4(v,bars){
       let series=v.indicatorSeries.get(key);
       if(!series){
         series=v.chart.addSeries(histogram?L.HistogramSeries:L.LineSeries,{
-          color:s.color,title:s.name,priceScaleId:"right",priceLineVisible:false,lastValueVisible:false,
+          color:s.color,title:pane===0?"":s.name,priceScaleId:"right",priceLineVisible:false,lastValueVisible:false,
           ...(histogram?{base:0}:{lineWidth:1,crosshairMarkerVisible:true}),
           ...(pane===1?{priceFormat:{type:"price",precision:2,minMove:0.01}}:{})
         },pane);
@@ -1751,7 +1760,7 @@ function renderIndicators4(v,bars){
       // Whitespace points keep the missing warm-up period blank, not zero or interpolated.
       const points=s.points.map(p=>Number.isFinite(p.value)?{time:p.time,value:p.value,...(histogram?{color:p.value>0?"#ff6767":p.value<0?"#00d99a":"#64748b"}:{})}:{time:p.time});
       series.setData(points);
-      v.indicatorValues.push({name:s.name,byTime:new Map(s.points.map(p=>[p.time,p.value])),latest:s.points.at(-1)?.value});
+      v.indicatorValues.push({name:s.name,pane,color:s.color,byTime:new Map(s.points.map(p=>[p.time,p.value])),latest:s.points.at(-1)?.value});
     }
   }
   // Add replacements before removing old ones. This keeps the subpane and its manually resized height.
