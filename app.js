@@ -993,7 +993,7 @@ function renderAll() {
             <div>${fut ? (item.side === "S" ? "空單" : "多單") : short ? "空單" : "持有"}: ${fmtQty(item, qty)}</div>
             <div class="span2">${fut ? "名目價值" : short ? "空單市值" : "市值"}(NT): $${Math.round(valTwd).toLocaleString()}${fut ? ` <span class="chg chg-na">每點 ${mult}</span>` : ""}</div>
             <div class="pnl-box ${colorClass}">
-              <span>未實現損益（毛）:</span>
+              <span>未實現損益（未扣費稅）:</span>
               <span>${sign}$${Math.round(pnlTwd).toLocaleString()} (${pnlExtra})</span>
             </div>
             <div class="span2 ${pnlClass4(estimatedNet)}" title="以已知或預設費用估計來回費稅，美股按目前匯率估算，不含借款借券與持有期間費用">預估扣費後: ${money4(estimatedNet)}</div>
@@ -1162,7 +1162,7 @@ const CHART_PREF_KEY44="stockChartPreferencesV44";
 const CHART_PREF_ALLOWED44={
   interval:["line","1m","5m","15m","30m","60m","1d","1wk","1mo"],
   futuresInterval:["line","1m","5m","15m","30m","60m"],
-  overlay:["none","ma","boll"],osc:["none","kd","rsi","macd","bias"]
+  overlay:["none","ma","boll"],osc:["none","volume","kd","rsi","macd","bias"]
 };
 let chartPreference44=readChartPreference44();
 function readChartPreference44(){
@@ -1276,10 +1276,10 @@ function chartVolumeData(h,bars){
 }
 function resetChart(){
   const v=chartView;if(!v || !window.LightweightCharts)return;
-  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];v.indicatorSeries=new Map();v.indicatorValues=[];v.hoverTime=null;v.barByTime=new Map();v.volumeByTime=new Map();v.signature=null;
+  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];v.indicatorSeries=new Map();v.indicatorValues=[];v.hoverTime=null;v.barByTime=new Map();v.volumeByTime=new Map();v.volumeSubActive=null;v.volumeBucketStep=null;v.signature=null;
   v.observer?.disconnect();v.chart?.remove();
   const canvas=document.getElementById("chartCanvas");
-  canvas.classList.toggle("has-osc",v.interval!=="line"&&el4("chartOsc").value!=="none");
+  canvas.classList.toggle("has-osc",el4("chartOsc").value==="volume"||(v.interval!=="line"&&el4("chartOsc").value!=="none"));
   const L=window.LightweightCharts, h=quoteSubjects().find(h=>h.symbol===v.symbol);
   if(!h)return;
   const fmt=t=>chartTime(t,v.zone,longChart4(v.interval));
@@ -1383,6 +1383,7 @@ function updateChartFromSamples(){
   const volumeBars=isTwStock(h)?regularChartVolume(h,v,bars,session):chartVolumeData(h,bars);
   v.regularVolumeMap=new Map(volumeBars.map(b=>[b.time,b]));
   v.volumeByTime=v.regularVolumeMap;v.barByTime=new Map(bars.map(b=>[b.time,b]));
+  v.volumeBucketStep=isTwStock(h)&&!longChart4(v.interval)?step4(v.interval):null;
   const signature=JSON.stringify([bars,prev,cost,volumeBars,el4("chartOverlay").value,el4("chartOsc").value]);
   if(v.signature!==signature || v.fit){
     v.signature=signature;
@@ -1403,7 +1404,7 @@ function updateChartFromSamples(){
       }
     }
     v.avg.setData(average);
-    renderIndicators4(v,bars);
+    renderIndicators4(v,bars,volumeBars);
     for(const line of v.lines||[])v.series.removePriceLine(line);
     v.lines=[];
     for(const [price,title,color] of [[prev,"昨收／參考","#9ba9bc"],[cost,"個人成本","#00d2ff"]]){
@@ -1539,8 +1540,8 @@ function renderTrade4(){
   const days=Number(el4("tradePeriod").value),cut=days?date4(Date.now()-days*86400000):"",r=realizedList.filter(x=>!cut||dateParse4(x.date)>=cut);
   const all=r.map(x=>number4(x.pnlTwd)).filter(Number.isFinite),net=r.map(x=>number4(x.netPnlTwd)).filter(Number.isFinite),wins=all.filter(x=>x>0),losses=all.filter(x=>x<0),sum=a=>a.reduce((n,x)=>n+x,0);
   const p=perf4(portfolioV4.snapshots),draw=p.at(-1)?.dd;
-  el4("tradeMetrics").innerHTML=[["交易筆數",r.length],["毛損益",money4(sum(all)),sum(all)],["勝率（毛）",all.length?(100*wins.length/all.length).toFixed(1)+"%":"—"],["獲利因子（毛）",losses.length?(sum(wins)/-sum(losses)).toFixed(2):"—"],["平均獲利",wins.length?money4(sum(wins)/wins.length):"—",wins.length?1:0],["平均虧損",losses.length?money4(sum(losses)/losses.length):"—",losses.length?-1:0],["最大單筆獲利",wins.length?money4(Math.max(...wins)):"—",wins.length?1:0],["最大回撤（已記錄期間）",Number.isFinite(draw)?draw.toFixed(2)+"%":"—",Number.isFinite(draw)?-draw:0],["完整費用／匯率資料之淨損益",net.length?money4(sum(net)):"—",net.length?sum(net):0]].map(x=>metric4(...x)).join("");
-  el4("tradeHint").textContent="毛損益維持舊算法；淨損益僅 "+net.length+"/"+r.length+" 筆具有完整費用及匯率（含估算）資料。勝率按平倉紀錄，回撤為資金流調整日快照估計，非逐筆回撤。";
+  el4("tradeMetrics").innerHTML=[["交易筆數",r.length],["已實現損益（未扣費稅）",money4(sum(all)),sum(all)],["勝率（未扣費稅）",all.length?(100*wins.length/all.length).toFixed(1)+"%":"—"],["平均獲利（未扣費稅）",wins.length?money4(sum(wins)/wins.length):"—",wins.length?1:0],["平均虧損（未扣費稅）",losses.length?money4(sum(losses)/losses.length):"—",losses.length?-1:0],["最大單筆獲利（未扣費稅）",wins.length?money4(Math.max(...wins)):"—",wins.length?1:0],["最大回撤（已記錄期間）",Number.isFinite(draw)?draw.toFixed(2)+"%":"—",Number.isFinite(draw)?-draw:0],["完整費用／匯率資料之淨損益",net.length?money4(sum(net)):"—",net.length?sum(net):0]].map(x=>metric4(...x)).join("");
+  el4("tradeHint").textContent="未扣費稅＝只計入買賣價差；淨損益＝扣除已記錄或估算費稅及適用匯率後。淨損益僅 "+net.length+"/"+r.length+" 筆具有完整費用及匯率（含估算）資料。勝率按平倉紀錄。回撤為資金流調整日快照估計，非逐筆回撤。";
   const monthly={};for(const x of r){const month=dateParse4(x.date).slice(0,7);if(month)monthly[month]=(monthly[month]||0)+(number4(x.pnlTwd)||0);}
   const max=Math.max(1,...Object.values(monthly).map(Math.abs));el4("monthlyPnl").innerHTML=Object.entries(monthly).sort((a,b)=>b[0].localeCompare(a[0])).map(([m,v])=>'<div class="v4-month"><span>'+esc(m)+'</span><div class="bar"><i style="width:'+Math.abs(v)/max*100+'%;background:'+(v>0?"#ff4d4d":v<0?"#00e676":"#94a3b8")+'"></i></div><b class="'+pnlClass4(v)+'">'+money4(v)+'</b></div>').join("")||"尚無交易紀錄";
 }
@@ -1553,8 +1554,8 @@ function renderWatch4(){
 function renderPortfolio4(){
   if(!el4("portfolioPanel"))return;
   const v=valuation4(),r=portfolioV4.snapshots,last=r.at(-1),today=date4(),day=new Date(today+"T12:00:00+08:00"),monday=new Date(day.getTime()-((day.getUTCDay()+6)%7)*86400000),eq=v.missing||portfolioV4.cashIncomplete?null:v.equity;
-  el4("portfolioMetrics").innerHTML=[["估算總資產",money4(eq)],["股票多單市值",money4(v.missing?null:v.long)],["現金及保證金本金",money4(v.cash)],["空單／期貨未實現（毛）",money4(v.missing?null:v.derivative),v.missing?0:v.derivative],["日損益",money4(periodPnl4(r,today)),periodPnl4(r,today)??0],["本週損益",money4(periodPnl4(r,date4(monday.getTime()))),periodPnl4(r,date4(monday.getTime()))??0],["本月損益",money4(periodPnl4(r,today.slice(0,7)+"-01")),periodPnl4(r,today.slice(0,7)+"-01")??0],["今年損益",money4(periodPnl4(r,today.slice(0,4)+"-01-01")),periodPnl4(r,today.slice(0,4)+"-01-01")??0],["累計淨入金／出金",money4(external4())]].map(x=>metric4(...x)).join("");
-  el4("portfolioHint").textContent=(!cashEnabled4()?"尚未設定起始現金，不會產生虛構總資產或歷史績效。":portfolioV4.cashIncomplete?"現金記帳有缺項；核對券商餘額後按現金更正並確認完整。":v.missing?"有 "+v.missing+" 檔缺可靠報價或匯率，暫不計總資產。":"總資產為現金本金＋股票多單市值＋空單／期貨未實現毛損益，"+(v.delayed?"含延遲或近期成交價。":"依目前可取得成交價估算。"))+" 期貨保證金、未扣未來平倉費及非台幣現金匯率風險不會自動推估。";
+  el4("portfolioMetrics").innerHTML=[["估算總資產",money4(eq)],["股票多單市值",money4(v.missing?null:v.long)],["現金及保證金本金",money4(v.cash)],["空單／期貨未實現（未扣費稅）",money4(v.missing?null:v.derivative),v.missing?0:v.derivative],["日損益",money4(periodPnl4(r,today)),periodPnl4(r,today)??0],["本週損益",money4(periodPnl4(r,date4(monday.getTime()))),periodPnl4(r,date4(monday.getTime()))??0],["本月損益",money4(periodPnl4(r,today.slice(0,7)+"-01")),periodPnl4(r,today.slice(0,7)+"-01")??0],["今年損益",money4(periodPnl4(r,today.slice(0,4)+"-01-01")),periodPnl4(r,today.slice(0,4)+"-01-01")??0],["累計淨入金／出金",money4(external4())]].map(x=>metric4(...x)).join("");
+  el4("portfolioHint").textContent=(!cashEnabled4()?"尚未設定起始現金，不會產生虛構總資產或歷史績效。":portfolioV4.cashIncomplete?"現金記帳有缺項；核對券商餘額後按現金更正並確認完整。":v.missing?"有 "+v.missing+" 檔缺可靠報價或匯率，暫不計總資產。":"總資產為現金本金＋股票多單市值＋空單／期貨未扣費稅之未實現損益，"+(v.delayed?"含延遲或近期成交價。":"依目前可取得成交價估算。"))+" 期貨保證金、未扣未來平倉費及非台幣現金匯率風險不會自動推估。";
   const period=Number(el4("equityPeriod").value),cut=period?date4(Date.now()-period*86400000):"",shown=r.filter(x=>!cut||x.date>=cut);
   draw4(el4("equityCanvas"),[{color:colors4[0],points:shown.map(x=>({time:x.ts,value:x.equity}))}]);
   el4("equityCaption").textContent=r.length?"自 "+r[0].date+" 開始，每日最後一次有效快照；僅開網頁時更新。最近 "+last.date+(last.delayed?"（含延遲報價）":"")+"，日週月年損益扣除外部金流，沒有比較基準則留空。":"尚無資產快照，請先啟用追蹤。";
@@ -1714,13 +1715,26 @@ function indicators4(bars,overlay,osc){
 function renderIndicatorValues4(v){
   const main=el4("chartMainValues"),panel=el4("indicatorPanel"),sub=el4("indicatorValues");
   main.hidden=el4("chartOverlay").value==="none";panel.hidden=el4("chartOsc").value==="none";
+  const osc=el4("chartOsc").value,volumeSelected=osc==="volume";
   if(v.interval==="line"){
     const note="請切換至 K 線週期計算技術指標。";
-    main.textContent=main.hidden?"":note;sub.textContent=panel.hidden?"":note;return;
+    main.textContent=main.hidden?"":note;
+    if(!volumeSelected){sub.textContent=panel.hidden?"":note;return;}
   }
   const hovered=v.hoverTime!==null&&v.barByTime?.has(v.hoverTime);
   function renderLegend(target,pane,hidden){
     if(hidden){target.textContent="";return;}
+    if(pane===0&&v.interval==="line")return;
+    if(pane===1&&volumeSelected){
+      const t=v.hoverTime;
+      const key=t!==null&&v.volumeBucketStep?Math.floor(t/v.volumeBucketStep)*v.volumeBucketStep:t;
+      const recent=v.volumeByTime?.size?[...v.volumeByTime.values()].at(-1):null;
+      const row=t!==null?v.volumeByTime?.get(key):recent;
+      const stamp=t!==null?chartTime(t,v.zone,longChart4(v.interval)):recent?"最近可用量 "+chartTime(recent.time,v.zone,longChart4(v.interval)):"尚無成交量資料";
+      target.innerHTML='<span class="chart-indicator-time">'+esc(stamp)+'</span> <span class="chart-indicator-value">成交量 '+(row?esc(formatChartVolume(row.value,v.volumeUnit)):"—")+'</span>';
+      target.title="成交量以原本行情來源為準；台股為一般整股（張），缺資料留空，不使用零股或推估量。";
+      return;
+    }
     const lines=(v.indicatorValues||[]).filter(s=>s.pane===pane).map(s=>{
       const value=hovered?s.byTime.get(v.hoverTime):s.latest;
       const color=/^#[0-9a-f]{6}$/i.test(s.color)?s.color:"#a9b8d0";
@@ -1732,8 +1746,14 @@ function renderIndicatorValues4(v){
   }
   renderLegend(main,0,main.hidden);renderLegend(sub,1,panel.hidden);
 }
-function renderIndicators4(v,bars){
-  const overlay=el4("chartOverlay").value,osc=el4("chartOsc").value,active=overlay!=="none"||osc!=="none",showSub=v.interval!=="line"&&osc!=="none";
+function renderIndicators4(v,bars,volumeBars=[]){
+  const overlay=el4("chartOverlay").value,osc=el4("chartOsc").value,active=overlay!=="none"||osc!=="none",volumeSelected=osc==="volume",showSub=volumeSelected||(v.interval!=="line"&&osc!=="none");
+  if(v.volumeSubActive!==volumeSelected){
+    v.volumeSubActive=volumeSelected;
+    v.volume.applyOptions({visible:!volumeSelected});
+    v.volume.priceScale().applyOptions({visible:!volumeSelected});
+    v.series.priceScale().applyOptions({scaleMargins:{top:.1,bottom:volumeSelected ? .1 : .25}});
+  }
   el4("indicatorPanel").hidden=osc==="none";el4("chartMainValues").hidden=overlay==="none";
   const canvas=el4("chartCanvas"),wasSub=v.chart.panes().length>1;
   canvas.classList.toggle("has-osc",showSub);
@@ -1743,6 +1763,17 @@ function renderIndicators4(v,bars){
   const L=window.LightweightCharts,desired=new Set();
   v.indicatorSeries=v.indicatorSeries||new Map();
   v.indicatorValues=[];v.indicatorSampled=bars.some(b=>b.sampled);
+  if(volumeSelected){
+    // Reuse the already validated volume data, including original unit and unknown intervals.
+    const key="1:volume:hist";desired.add(key);
+    let series=v.indicatorSeries.get(key);
+    if(!series){
+      series=v.chart.addSeries(L.HistogramSeries,{title:"成交量（"+v.volumeUnit+"）",priceScaleId:"right",base:0,color:"#64748b",priceLineVisible:false,lastValueVisible:false,priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)}},1);
+      v.indicatorSeries.set(key,series);
+      series.priceScale().applyOptions({autoScale:true,scaleMargins:{top:.1,bottom:0}});
+    }
+    series.setData(volumeBars.map(b=>({time:b.time,value:b.value,color:b.color})));
+  }
   for(const [pane,items] of [[0,data.main],[1,data.sub]]){
     for(const s of items){
       const histogram=pane===1&&osc==="macd"&&s.name==="柱值";
