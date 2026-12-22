@@ -8,6 +8,7 @@ let currentAccount = urlParams.get("account") || localStorage.getItem("currentAc
 // holdings = [{ symbol, name, market, lots: [{ id, cost, qty, date }] }]
 let holdings = [];
 let realizedList = [];
+let portfolioV4 = newPortfolio4(), marketDetails = {}, benchmarkData=null;
 let usdTwdRate = 32.25;
 let fxReceived=false, fxMeta=null;
 try {
@@ -109,7 +110,7 @@ function normalizeHoldings(list) {
     if (Array.isArray(h.lots)) {
       lots = h.lots
         .filter(l => l && Number(l.qty) > 0)
-        .map(l => ({ id: l.id || uid(), cost: Number(l.cost), qty: Number(l.qty), date: l.date || "" }));
+        .map(l => ({ id: l.id || uid(), cost: Number(l.cost), qty: Number(l.qty), date: l.date || "", feeOrig: number4(l.feeOrig), feeKind:l.feeKind||"", entryRate:number4(l.entryRate) }));
     } else {
       lots = Number(h.qty) > 0
         ? [{ id: uid(), cost: Number(h.cost), qty: Number(h.qty), date: "" }]
@@ -124,7 +125,7 @@ function normalizeHoldings(list) {
         : h.side === "S"
         ? { side: "S", qsym: h.qsym || String(h.symbol).split("#")[0] }
         : {};
-      map.set(h.symbol, { symbol: h.symbol, name: h.name || "", market: h.market || "US", lots, ...extra });
+      map.set(h.symbol, { symbol: h.symbol, name: h.name || "", market: h.market || "US", lots, industry:h.industry||"", ...extra });
     }
   });
   return [...map.values()].filter(h => h.lots.length > 0);
@@ -167,6 +168,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   loadSavedQuotes();
   updateQtyInputs();
   setupFormEvents();
+  setupV4();
 
   // 1. 載入雲端資料
   await loadDataFromRemote();
@@ -253,13 +255,19 @@ function buildSymbol(symbol, market) {
 }
 
 function addLot(symbol, name, market, cost, qty, extra = {}) {
-  const lot = { id: uid(), cost, qty, date: new Date().toLocaleDateString("zh-TW") };
+  const h={market,...extra}, fee=tradeFee4(h,cost,qty,"entry",number4(document.getElementById("tradeFee").value));
+  const rate=market==="US"?(number4(document.getElementById("tradeFx").value)||validFx4()):1;
+  const industry=document.getElementById("tradeIndustry").value.trim();
+  if(cashEnabled4()&&(fee.amount===null||!(rate>0))) {alert("未提供完整費用或匯率，請先補現金更正；本筆現金記帳暫不完整。");portfolioV4.cashIncomplete=true;}
+  const lot = { id: uid(), cost, qty, date: new Date().toLocaleDateString("zh-TW"),feeOrig:fee.amount,feeKind:fee.kind,entryRate:rate };
+  if(cashEnabled4()&&rate>0) ledger4("entry",-(dirOf(h)>0&&!isFut(h)?cost*qty:0)*rate-(fee.amount??0)*rate,name||symbol);
   const existing = holdings.find(h => h.symbol === symbol);
   if (existing) {
     existing.lots.push(lot); // 同一檔股票：加一批，成本自動合併計算
     if (!existing.name && name) existing.name = name;
+    if(industry)existing.industry=industry;
   } else {
-    holdings.push({ symbol, name, market, lots: [lot], ...extra });
+    holdings.push({ symbol, name, market, lots: [lot], industry, ...extra });
   }
 }
 
@@ -455,7 +463,7 @@ async function switchAccount() {
   currentAccount = newAccount;
   accountLoaded=false;
   document.querySelector("#addForm button[type=submit]").disabled=true;
-  holdings=[];realizedList=[];renderAll();
+  holdings=[];realizedList=[];portfolioV4=newPortfolio4();marketDetails={};benchmarkData=null;el4("benchmarkCanvas").hidden=true;el4("benchmarkStatus").textContent="";renderAll();syncV4Inputs();
   for(const state of Object.values(pollStates)){state.next=0;state.slowAt=Date.now()+3000;state.missing=true;}
   pendingSync = false;
   liveQuotes = {};
@@ -487,8 +495,9 @@ window.toggleLots = toggleLots;
 function deleteLot(symbol, lotId) {
   const item = holdings.find(h => h.symbol === symbol);
   if (!item) return;
-  if (!confirm("確定刪除這一筆買入紀錄？")) return;
+  if (!confirm("確定刪除這一筆買入紀錄？追蹤現金時須另外核對並更正現金本金。")) return;
 
+  if(cashEnabled4())portfolioV4.cashIncomplete=true;
   item.lots = item.lots.filter(l => l.id !== lotId);
   if (item.lots.length === 0) {
     holdings = holdings.filter(h => h.symbol !== symbol);
@@ -532,6 +541,15 @@ function sellStock(symbol) {
     return;
   }
 
+  const suggested=tradeFee4(item,sellPrice,sellQty,"exit",null);
+  const feeInput=prompt("本次實際費稅總額（原幣）；留白採設定費率"+(suggested.amount===null?"（目前未知）":"（估算 "+suggested.amount.toFixed(2)+"）"),"");
+  if(feeInput===null)return;
+  if(feeInput.trim()!==""&&(!(number4(feeInput)>=0)||number4(feeInput)===null)){alert("費用無效");return;}
+  const exitFee=tradeFee4(item,sellPrice,sellQty,"exit",number4(feeInput));
+
+  let exitRate=1;
+  if(item.market==="US"){const r=prompt("本次成交換算匯率（NTD/USD），空白表示未知",validFx4()||"");if(r===null)return;exitRate=number4(r);if(exitRate!==null&&exitRate<=0){alert("匯率無效");return;}}
+  let entryFeeTwd=0, complete=exitFee.amount!==null&&exitRate>0, estimated=exitFee.kind==="估算", fxPnl=0;
   // 先進先出，逐批扣除
   let remain = sellQty;
   let costSum = 0;
@@ -546,13 +564,24 @@ function sellStock(symbol) {
     const take = Math.min(lot.qty, remain);
     pnlOrig += dirOf(item) * (sellPrice - lot.cost) * take * multOf(item);
     costSum += lot.cost * take;
+    const entryRate=item.market==="US"?number4(lot.entryRate):1;
+    const entryFee=number4(lot.feeOrig);
+    if(entryFee===null||!(entryRate>0))complete=false;
+    if(lot.feeKind==="估算")estimated=true;
+    if(entryFee!==null&&entryRate>0)entryFeeTwd+=entryFee*take/lot.qty*entryRate;
+    if(entryRate>0&&exitRate>0)fxPnl+=dirOf(item)*lot.cost*take*multOf(item)*(exitRate-entryRate);
     remain -= take;
-    if (lot.qty - take > 1e-9) newLots.push({ ...lot, qty: lot.qty - take });
+    if (lot.qty - take > 1e-9) newLots.push({ ...lot, qty: lot.qty - take,feeOrig:entryFee===null?null:entryFee*(lot.qty-take)/lot.qty });
   }
 
   const rate = item.market === "US" ? usdTwdRate : 1;
   const pnlTwd = pnlOrig * rate;
 
+  const netPnlTwd=complete?pnlOrig*exitRate+fxPnl-entryFeeTwd-exitFee.amount*exitRate:null;
+  if(cashEnabled4()){
+    if(!(exitRate>0)||exitFee.amount===null)portfolioV4.cashIncomplete=true;
+    if(exitRate>0)ledger4("exit",(!fut&&!short?sellPrice*sellQty:pnlOrig)*exitRate-(exitFee.amount??0)*exitRate,item.name||item.symbol);
+  }
   realizedList.unshift({
     id: Date.now(),
     date: new Date().toLocaleDateString("zh-TW"),
@@ -564,7 +593,7 @@ function sellStock(symbol) {
     sellPrice: sellPrice,
     qty: sellQty,
     pnlOrig: pnlOrig,
-    pnlTwd: pnlTwd
+    pnlTwd: pnlTwd, netPnlTwd, feeKind:estimated?"估算":"實際/填報",exitFeeOrig:exitFee.amount,exitRate
   });
 
   item.lots = newLots;
@@ -578,8 +607,9 @@ window.sellStock = sellStock;
 
 // 刪除已實現紀錄
 function deleteRealized(id) {
-  if (confirm("確定刪除這筆賣出紀錄？")) {
-    realizedList = realizedList.filter(r => r.id !== id);
+  if (confirm("確定刪除這筆賣出紀錄？追蹤現金時須另外核對並更正現金本金。")) {
+    if(cashEnabled4())portfolioV4.cashIncomplete=true;
+  realizedList = realizedList.filter(r => r.id !== id);
     saveAndSync();
   }
 }
@@ -602,12 +632,15 @@ async function loadDataFromRemote(silent=false) {
     const rawHoldings = Array.isArray(data.holdings) ? data.holdings : [];
     const needMigrate = rawHoldings.some(h => !Array.isArray(h.lots));
 
-    const oldSymbols=holdings.map(h=>h.symbol).join("|");
+    const oldSymbols=quoteSubjects().map(h=>h.symbol).join("|");
+    const firstLoad=!accountLoaded;
     accountLoaded=true;
     document.querySelector("#addForm button[type=submit]").disabled=false;
     holdings = normalizeHoldings(rawHoldings);
     realizedList = Array.isArray(data.realized) ? data.realized : [];
-    if(oldSymbols!==holdings.map(h=>h.symbol).join("|"))for(const st of Object.values(pollStates))st.next=0;
+    portfolioV4=normalizePortfolio4(data.portfolioV4);
+    if(firstLoad)syncV4Inputs();
+    if(oldSymbols!==quoteSubjects().map(h=>h.symbol).join("|"))for(const st of Object.values(pollStates))st.next=0;
 
 
     renderAll();
@@ -636,6 +669,7 @@ function startCountdown(){
     const now=Date.now();
     for(const market of Object.keys(pollStates)) if(now>=pollStates[market].next) pollMarket(market);
     pollTwBackup();
+    maybeCapture4();
     if(now>=nextCloud){nextCloud=now+60000;refreshCloud();}
     if(chartView && now>=chartView.nextHistory && !chartView.loading) loadChartHistory();
     const el=document.getElementById("countdownText");
@@ -654,7 +688,7 @@ async function manualRefresh(){
 window.manualRefresh=manualRefresh;
 
 // 同步資料至 Cloudflare Worker
-async function saveAndSync(silent = false) {
+async function saveAndSync(silent = false, skipFetch=false) {
   if(!accountLoaded){alert("雲端資料尚未成功載入，為避免覆蓋舊資料，請重新整理網站。");return;}
   dataRevision++;
   renderAll();
@@ -663,7 +697,7 @@ async function saveAndSync(silent = false) {
 
   const payload = {
     holdings: holdings,
-    realized: realizedList
+    realized: realizedList, portfolioV4
   };
 
   try {
@@ -690,12 +724,13 @@ async function saveAndSync(silent = false) {
     return;
   } finally {syncInFlight--;}
 
-  if(pendingSync) return saveAndSync(true);
-  await fetchData();
+  if(pendingSync) return saveAndSync(true,skipFetch);
+  if(!skipFetch)await fetchData();
 }
 
 function deleteStock(symbol) {
   if (confirm(`確定刪除未實現持股 ${symbol}？（所有批次都會一起刪除）`)) {
+    if(cashEnabled4())portfolioV4.cashIncomplete=true;
     holdings = holdings.filter(h => h.symbol !== symbol);
     saveAndSync();
   }
@@ -714,7 +749,7 @@ async function pollTwBackup(force=false){
   if(document.hidden||twBackupState.busy||(!force&&!tradingWindow("TW")))return;
   const generation=accountGeneration,now=Date.now();
   if(twBackupState.generation!==generation){twBackupState.generation=generation;twBackupState.next.clear();}
-  const due=[...new Set(holdings.filter(h=>["TW","TWO"].includes(h.market)&&twBackupNeeded(h,now)).map(qsymOf))]
+  const due=[...new Set(quoteSubjects().filter(h=>["TW","TWO"].includes(h.market)&&twBackupNeeded(h,now)).map(qsymOf))]
     .filter(sym=>now>=(twBackupState.next.get(sym)||0));
   if(!due.length)return;
   // 一批最多六檔，每檔一分鐘最多查一次，避免 Yahoo 限流。與 MIS 輪詢互不等待。
@@ -730,7 +765,7 @@ async function pollTwBackup(force=false){
     let updated=false;
     for(const q of data.quoteResponse?.result||[]){
       if(q.source!=="yahoo-delayed"||!q.quoteTime)continue;
-      for(const h of holdings.filter(h=>["TW","TWO"].includes(h.market)&&qsymOf(h)===q.symbol)){
+      for(const h of quoteSubjects().filter(h=>["TW","TWO"].includes(h.market)&&qsymOf(h)===q.symbol)){
         quoteChecks[h.symbol]=Date.now();
         if(applyQuote(h.symbol,q.regularMarketPrice,q.regularMarketPreviousClose,q))updated=true;
       }
@@ -742,7 +777,7 @@ async function pollTwBackup(force=false){
 const pollStates=Object.fromEntries(["TW","US","FUT","FX"].map(k=>[k,{busy:false,next:0,slowAt:Date.now()+3000,failures:0,missing:false}]));
 function marketSymbols(k){
   if(k==="FX") return ["USDTWD=X"]; // 不論持有何種資產，均獨立取得匯率
-  return [...new Set(holdings.filter(h=>k==="TW"?["TW","TWO"].includes(h.market):h.market===k).map(h=>k==="FUT"?h.fkey:qsymOf(h)).filter(Boolean))];
+  return [...new Set(quoteSubjects().filter(h=>k==="TW"?["TW","TWO"].includes(h.market):h.market===k).map(h=>k==="FUT"?h.fkey:qsymOf(h)).filter(Boolean))];
 }
 function wallClock(zone,date=new Date()){
   const parts=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:zone,weekday:"short",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(date).map(x=>[x.type,x.value]));
@@ -795,7 +830,7 @@ async function pollMarket(k,force=false){
   const symbols=marketSymbols(k), generation=accountGeneration;
   if(!symbols.length){state.next=Date.now()+60000;return;}
   const interval=k==="FX"?60000:tradingWindow(k)?(k==="US"?10000:3000):60000;
-  const slow=k==="FX" || (k!=="TW" && Date.now()>=state.slowAt && (state.missing || symbols.some(sym=>k==="FUT"?holdings.some(h=>h.fkey===sym&&!liveMeta[h.symbol]?.quoteTime):holdings.some(h=>qsymOf(h)===sym&&!liveMeta[h.symbol]?.quoteTime))));
+  const slow=k==="FX" || (k!=="TW" && Date.now()>=state.slowAt && (state.missing || symbols.some(sym=>k==="FUT"?quoteSubjects().some(h=>h.fkey===sym&&!liveMeta[h.symbol]?.quoteTime):quoteSubjects().some(h=>qsymOf(h)===sym&&!liveMeta[h.symbol]?.quoteTime))));
   if(slow)state.slowAt=Date.now()+60000;
   state.next=Date.now()+interval;
   const size=k==="TW"?(slow?6:12):k==="FUT"?4:5;
@@ -815,8 +850,9 @@ async function pollMarket(k,force=false){
           if(q.symbol==="USDTWD=X"){if(applyFxQuote(q)){successes++;returned.add(q.symbol);}continue;}
           const target=k==="FUT"?q.key:q.symbol;
           if(k==="TW" && ["mis","mis-prev","mis-cache"].includes(q.source)) recordRegularLots(target,q.regularLots,q.regularVolumeTime);
-          for(const h of holdings.filter(h=>k==="FUT"?isFut(h)&&h.fkey===target:!isFut(h)&&qsymOf(h)===target)){
+          for(const h of quoteSubjects().filter(h=>k==="FUT"?isFut(h)&&h.fkey===target:!isFut(h)&&qsymOf(h)===target)){
             quoteChecks[h.symbol]=Date.now();
+            if(q.marketDetails && (!marketDetails[h.symbol] || q.marketDetails.time>=marketDetails[h.symbol].time)) marketDetails[h.symbol]=q.marketDetails;
             const price=k==="FUT"?q.price:q.regularMarketPrice, prev=k==="FUT"?q.prev:q.regularMarketPreviousClose;
             if(price>0){successes++;if(q.quoteTime && (k!=="TW" || Date.now()-q.quoteTime<TW_BACKUP_AFTER)) returned.add(target);applyQuote(h.symbol,price,prev,{...q,referenceOnly:q.referenceOnly||q.source==="mis-prev"||q.source==="finmind"});}
           }
@@ -949,7 +985,7 @@ function renderAll() {
           ${expanded ? `<div class="lots-list">${lotsRows}</div>` : ""}
         </div>
         <div class="card-actions">
-          <button class="btn-chart" data-chart="${esc(item.symbol)}">走勢圖</button>
+          <button class="btn-chart" data-chart="${esc(item.symbol)}">走勢圖</button><button class="btn-chart" onclick="editIndustry4(${esc(JSON.stringify(item.symbol))})">產業</button>
           <button class="btn-sell" onclick="sellStock(${esc(JSON.stringify(item.symbol))})">${fut ? "💰 平倉" : short ? "🔄 回補" : "💰 賣出"}</button>
           <button class="btn-del" onclick="deleteStock(${esc(JSON.stringify(item.symbol))})">刪除</button>
         </div>
@@ -1008,7 +1044,7 @@ function renderAll() {
     realizedTbody.innerHTML = "";
 
     if (realizedList.length === 0) {
-      realizedTbody.innerHTML = '<tr><td colspan="9" style="text-align: center; color: var(--muted); padding: 20px;">尚無已實現賣出紀錄</td></tr>';
+      realizedTbody.innerHTML = '<tr><td colspan="10" style="text-align: center; color: var(--muted); padding: 20px;">尚無已實現賣出紀錄</td></tr>';
     } else {
       realizedList.forEach(r => {
         sumRealizedTwd += r.pnlTwd;
@@ -1026,6 +1062,7 @@ function renderAll() {
           <td>${r.qty}${r.market === "FUT" ? " 口" : ""}</td>
           <td class="${colorClass}">${sign}$${r.pnlOrig.toFixed(2)}</td>
           <td class="${colorClass}"><strong>${sign}$${Math.round(r.pnlTwd).toLocaleString()}</strong></td>
+          <td> ${number4(r.netPnlTwd)===null?"未知":money4(r.netPnlTwd)+(r.feeKind==="估算"?" ≈":"")}</td>
           <td><button style="background:none; border:none; color:var(--red); cursor:pointer; font-size:12px;" onclick="deleteRealized(${Number(r.id)})">刪除</button></td>
         `;
         realizedTbody.appendChild(tr);
@@ -1046,6 +1083,7 @@ function renderAll() {
     const html=tickerHtml ? tickerHtml+tickerHtml : '<span class="ticker-item">尚無持股資料</span>';
     if(tickerTrackEl.dataset.content!==html){tickerTrackEl.innerHTML=html;tickerTrackEl.dataset.content=html;}
   }
+  renderPortfolio4();
 }
 
 // ---------- 走勢圖：歷史 K 棒 + 本機實際成交快照，不補造缺失資料 ----------
@@ -1057,7 +1095,7 @@ try{sampleStore=JSON.parse(localStorage.getItem(SAMPLE_KEY)||"{}")||{};}catch{sa
 let sampleSaveAt=0;
 function sampleKey(h){return isFut(h)?"FUT:"+h.fkey:qsymOf(h);}
 function recordSample(symbol,price,ms,cumulativeVolume){
-  const h=holdings.find(h=>h.symbol===symbol);
+  const h=quoteSubjects().find(h=>h.symbol===symbol);
   if(!h || ms>Date.now()+10000 || ms<Date.now()-36*3600000)return;
   const key=sampleKey(h), time=Math.floor(ms/1000);
   const rows=Array.isArray(sampleStore[key])?sampleStore[key]:[];
@@ -1101,12 +1139,13 @@ function chartLibrary(){
   return chartLibraryPromise;
 }
 async function openChart(symbol){
-  const h=holdings.find(x=>x.symbol===symbol);if(!h)return;
+  const h=quoteSubjects().find(x=>x.symbol===symbol);if(!h)return;
   disposeChart();
   const dialog=document.getElementById("quoteDialog");
   document.getElementById("chartTitle").textContent=h.name+" · "+(isFut(h)?h.fkey:qsymOf(h));
   const select=document.getElementById("chartInterval");
-  select.value="line";select.querySelector('option[value="1d"]').disabled=isFut(h);
+  select.value="line";for(const o of select.options)o.disabled=isFut(h)&&longChart4(o.value);
+  document.getElementById("chartOverlay").value="none";document.getElementById("chartOsc").value="none";document.getElementById("indicatorPanel").hidden=true;document.getElementById("orderPanel").hidden=true;
   chartView={symbol,interval:"line",history:null,nextHistory:Infinity,loading:false,zone:h.market==="US"?"America/New_York":"Asia/Taipei",serial:0,fit:true};
   document.getElementById("chartReadout").textContent="載入中…";
   document.getElementById("chartStatus").textContent="正在載入圖表";
@@ -1153,10 +1192,10 @@ function recordRegularLots(symbol,total,ms){
 }
 function isTwStock(h){return h.market==="TW"||h.market==="TWO";}
 function regularChartVolume(h,v,bars,session){
-  if(v.interval==="1d")return []; // 日成交資訊未能分離一般交易，不把混合日成交量冒稱整股。
+  if(longChart4(v.interval))return []; // 日成交資訊未能分離一般交易，不把混合日成交量冒稱整股。
   const r=regularLotsStore[qsymOf(h)];
   if(!r||r.day!==session)return [];
-  const step=v.interval==="5m"?300:60, grouped=new Map();
+  const step=step4(v.interval), grouped=new Map();
   for(const [t,qty] of Object.entries(r.buckets)){
     if(!Number.isSafeInteger(qty)||qty<0)continue;
     const bucket=Math.floor(Number(t)/step)*step;
@@ -1189,17 +1228,17 @@ function chartVolumeData(h,bars){
 }
 function resetChart(){
   const v=chartView;if(!v || !window.LightweightCharts)return;
-  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];
+  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];v.indicatorLines=[];v.signature=null;
   v.observer?.disconnect();v.chart?.remove();
   const canvas=document.getElementById("chartCanvas");
-  const L=window.LightweightCharts, h=holdings.find(h=>h.symbol===v.symbol);
+  const L=window.LightweightCharts, h=quoteSubjects().find(h=>h.symbol===v.symbol);
   if(!h)return;
-  const fmt=t=>chartTime(t,v.zone,v.interval==="1d");
+  const fmt=t=>chartTime(t,v.zone,longChart4(v.interval));
   v.chart=L.createChart(canvas,{width:canvas.clientWidth,height:canvas.clientHeight,
     layout:{background:{type:"solid",color:"#101827"},textColor:"#a9b8d0",attributionLogo:true},
     grid:{vertLines:{color:"#202c40"},horzLines:{color:"#202c40"}},
     localization:{locale:"zh-TW",timeFormatter:fmt},
-    timeScale:{timeVisible:v.interval!=="1d",secondsVisible:false,tickMarkFormatter:fmt,borderColor:"#34415b",minBarSpacing:0.05,rightOffset:2},
+    timeScale:{timeVisible:!longChart4(v.interval),secondsVisible:false,tickMarkFormatter:fmt,borderColor:"#34415b",minBarSpacing:0.05,rightOffset:2},
     rightPriceScale:{borderColor:"#34415b",scaleMargins:{top:.1,bottom:.25}},
     leftPriceScale:{visible:true,borderColor:"#34415b",scaleMargins:{top:.79,bottom:0}},
     crosshair:{mode:L.CrosshairMode.Normal}});
@@ -1216,8 +1255,8 @@ function resetChart(){
   v.chart.subscribeCrosshairMove(param=>{
     if(chartView!==v)return;
     const b=param.seriesData?.get(v.series);
-    const step=v.interval==="5m"?300:60;
-    const vol=isTwStock(h)&&v.interval!=="1d"&&typeof param.time==="number"?v.regularVolumeMap?.get(Math.floor(param.time/step)*step):param.seriesData?.get(v.volume);
+    const step=step4(v.interval);
+    const vol=isTwStock(h)&&!longChart4(v.interval)&&typeof param.time==="number"?v.regularVolumeMap?.get(Math.floor(param.time/step)*step):param.seriesData?.get(v.volume);
     if(!b){renderChartReadout(v);if(vol)document.getElementById("chartReadout").textContent+=" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit);return;}
     document.getElementById("chartReadout").textContent=`${fmt(param.time)} · ${b.value!=null?"價格 "+b.value.toFixed(2):"開 "+b.open.toFixed(2)+" 高 "+b.high.toFixed(2)+" 低 "+b.low.toFixed(2)+" 收 "+b.close.toFixed(2)}${vol?" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit):" · 成交量 --"}`;
   });
@@ -1226,12 +1265,12 @@ function resetChart(){
 }
 async function loadChartHistory(){
   const v=chartView;if(!v||v.loading||!v.series||document.hidden)return;
-  const h=holdings.find(h=>h.symbol===v.symbol);if(!h){document.getElementById("quoteDialog").close();return;}
+  const h=quoteSubjects().find(h=>h.symbol===v.symbol);if(!h){document.getElementById("quoteDialog").close();return;}
   if(isFut(h)){v.nextHistory=Infinity;updateChartFromSamples();return;}
   const serial=++v.serial;
-  v.loading=true;v.nextHistory=Date.now()+(v.interval==="1d"?300000:60000);
+  v.loading=true;v.nextHistory=Date.now()+(longChart4(v.interval)?300000:60000);
   const controller=new AbortController();v.abort=controller;
-  const timeout=setTimeout(()=>controller.abort(),16000);
+  const timeout=setTimeout(()=>controller.abort(),35000);
   try{
     const interval=v.interval==="line"?"1m":v.interval;
     const params=new URLSearchParams({action:"history",symbol:qsymOf(h),interval});
@@ -1252,13 +1291,13 @@ async function loadChartHistory(){
 function composeChartBars(h,v){
   const hist=(v.history?.bars||[]).filter(b=>Number.isFinite(b.time)&&[b.open,b.high,b.low,b.close].every(n=>Number.isFinite(n)&&n>0)).sort((a,b)=>a.time-b.time);
   const samples=(sampleStore[sampleKey(h)]||[]).filter(r=>Number.isFinite(r.time)&&r.price>0);
-  const intraday=v.interval!=="1d";
+  const intraday=!longChart4(v.interval), single=["line","1m","5m"].includes(v.interval);
   const latest=Math.max(hist.at(-1)?.time||0,intraday?samples.at(-1)?.time||0:0);
   const session=latest?sessionKey(h,latest):"";
   const bars=new Map();
-  for(const b of hist)if(!intraday||sessionKey(h,b.time)===session)bars.set(b.time,{...b});
-  const cutoff=bars.size?Math.max(...bars.keys()):0, step=v.interval==="5m"?300:60;
-  if(intraday){
+  for(const b of hist)if(!single||sessionKey(h,b.time)===session)bars.set(b.time,{...b});
+  const cutoff=bars.size?Math.max(...bars.keys()):0, step=step4(v.interval);
+  if(intraday&&(single||!hist.length)){
     for(const r of samples){
       if(sessionKey(h,r.time)!==session)continue;
       const time=v.interval==="line"?r.time:Math.floor(r.time/step)*step;
@@ -1272,7 +1311,7 @@ function composeChartBars(h,v){
   return {bars:[...bars.values()].sort((a,b)=>a.time-b.time),session};
 }
 function renderChartReadout(v){
-  const h=holdings.find(h=>h.symbol===v.symbol);if(!h)return;
+  const h=quoteSubjects().find(h=>h.symbol===v.symbol);if(!h)return;
   const p=liveQuotes[h.symbol],prev=livePrev[h.symbol];
   const readout=document.getElementById("chartReadout");
   const status=compactQuoteStatus(h.symbol);
@@ -1281,24 +1320,24 @@ function renderChartReadout(v){
 }
 function updateChartFromSamples(){
   const v=chartView;if(!v||!v.series)return;
-  const h=holdings.find(h=>h.symbol===v.symbol);if(!h){document.getElementById("quoteDialog").close();return;}
+  const h=quoteSubjects().find(h=>h.symbol===v.symbol);if(!h){document.getElementById("quoteDialog").close();return;}
   const {bars,session}=composeChartBars(h,v);
-  const prev=livePrev[h.symbol]||(v.interval!=="1d"?v.history?.prev:null);
+  const prev=livePrev[h.symbol]||(!longChart4(v.interval)?v.history?.prev:null);
   const cost=avgCost(h), L=window.LightweightCharts;
   if(v.baseline&&prev>0)v.series.applyOptions({baseValue:{type:"price",price:prev}});
   else if(v.interval==="line"&&prev>0)v.series.applyOptions({color:(bars.at(-1)?.close||prev)>=prev?"#ff6767":"#00d99a"});
   const volumeBars=isTwStock(h)?regularChartVolume(h,v,bars,session):chartVolumeData(h,bars);
   v.regularVolumeMap=new Map(volumeBars.map(b=>[b.time,b]));
-  const signature=JSON.stringify([bars,prev,cost,volumeBars]);
+  const signature=JSON.stringify([bars,prev,cost,volumeBars,el4("chartOverlay").value,el4("chartOsc").value]);
   if(v.signature!==signature || v.fit){
     v.signature=signature;
     v.series.setData(bars.map(b=>v.interval==="line"?{time:b.time,value:b.close}:{time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));
     v.volume.setData(volumeBars);
     let weighted=0,volume=0;
     const average=[];
-    if(v.interval!=="1d"){
+    if(["line","1m","5m"].includes(v.interval)){
       if(isTwStock(h)){
-        const step=v.interval==="5m"?300:60, prices=new Map();
+        const step=step4(v.interval), prices=new Map();
         for(const b of bars)prices.set(Math.floor(b.time/step)*step,b);
         for(const b of volumeBars){
           const p=prices.get(b.time);
@@ -1309,6 +1348,7 @@ function updateChartFromSamples(){
       }
     }
     v.avg.setData(average);
+    renderIndicators4(v,bars);
     for(const line of v.lines||[])v.series.removePriceLine(line);
     v.lines=[];
     for(const [price,title,color] of [[prev,"昨收／參考","#9ba9bc"],[cost,"個人成本","#00d2ff"]]){
@@ -1317,11 +1357,201 @@ function updateChartFromSamples(){
     if(v.fit&&bars.length){v.chart.timeScale().fitContent();v.fit=false;}
   }
   renderChartReadout(v);
+  renderOrder4(h,bars);
   const note=isFut(h)?"指定月份合約 · 本機實際輪詢快照（非完整逐筆行情）；未開網頁期間無資料；成交量為相鄰快照累計量增量（部分區間），無日 K":
-    `歷史資料：${v.history?.source||"尚未取得"}（可能延遲）；輪詢快照另補於尾端，快照 K 棒非完整 OHLC。`;
+    `歷史資料：${v.history?.source||"尚未取得"}（可能延遲）；1/5 分 K 與分時可補輪詢快照；15/30/60 分及長週期以歷史資料為主。快照 K 棒非完整 OHLC。`;
   const regular=isTwStock(h)?regularLotsStore[qsymOf(h)]:null;
-  const regularNote=isTwStock(h)?(v.interval==="1d"?"；日成交資料未能分離整股，成交量留空":
+  const regularNote=isTwStock(h)?(longChart4(v.interval)?"；日成交資料未能分離整股，成交量留空":
     "；整股量取自證交所一般交易累計量差額，跨分鐘歸入後筆，未觀測區間留空"+(regular?.day===session?"；最新整股累計 "+regular.total.toLocaleString("zh-TW")+" 張":"")):"";
   document.getElementById("chartStatus").textContent=(session?`資料交易日 ${session} · `:"尚無走勢資料 · ")+note+regularNote+" · "+(h.market==="US"?"美東時間":"台北時間")+(v.historyError?" · "+v.historyError:"");
   document.getElementById("chartLegend").textContent=(isTwStock(h)?"一般整股成交量（張）":"成交量單位："+chartVolumeUnit(h))+"　藍線：個人成本　灰線：昨收／參考　金線：成交量加權近似均價（有可用成交量才顯示）";
+}
+
+// ---------- V4 資產、交易成本及績效 ----------
+function el4(id){return document.getElementById(id);}
+function number4(v){return v===null||v===undefined||String(v).trim()===""?null:Number.isFinite(Number(v))?Number(v):null;}
+function newPortfolio4(){return {openingCash:null,ledger:[],snapshots:[],fees:{},watchlist:[],cashIncomplete:false};}
+function normalizePortfolio4(raw){
+  const p=newPortfolio4();if(!raw||typeof raw!=="object")return p;
+  p.openingCash=number4(raw.openingCash);p.cashIncomplete=!!raw.cashIncomplete;
+  p.ledger=(Array.isArray(raw.ledger)?raw.ledger:[]).filter(x=>x&&Number.isFinite(x.amount)&&Number.isFinite(x.ts));
+  p.snapshots=(Array.isArray(raw.snapshots)?raw.snapshots:[]).filter(x=>x&&Number.isFinite(x.equity)&&Number.isFinite(x.external)&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)).sort((a,b)=>a.date.localeCompare(b.date));
+  p.fees=raw.fees&&typeof raw.fees==="object"?raw.fees:{};
+  p.watchlist=(Array.isArray(raw.watchlist)?raw.watchlist:[]).filter(x=>x&&["TW","TWO","US"].includes(x.market)&&typeof x.qsym==="string").slice(0,40).map(x=>({...x,symbol:"W:"+x.qsym,lots:[]}));
+  return p;
+}
+function quoteSubjects(){return [...holdings,...portfolioV4.watchlist];}
+function cashEnabled4(){return portfolioV4.openingCash!==null;}
+function validFx4(){return fxMeta?.price>0&&Date.now()-fxMeta.fetchedAt<86400000&&(!fxMeta.quoteTime||Date.now()-fxMeta.quoteTime<96*3600000)?fxMeta.price:null;}
+function ledger4(type,amount,note){portfolioV4.ledger.push({id:uid(),ts:Date.now(),type,amount,note:String(note||"").slice(0,160)});}
+function cash4(){return cashEnabled4()?portfolioV4.openingCash+portfolioV4.ledger.reduce((n,r)=>n+r.amount,0):null;}
+function external4(){return portfolioV4.ledger.filter(r=>["deposit","withdraw","correction"].includes(r.type)).reduce((n,r)=>n+r.amount,0);}
+function tradeFee4(h,price,qty,phase,override){
+  if(override!==null&&override>=0)return {amount:override,kind:"實際/填報"};
+  const f=portfolioV4.fees, notional=price*qty*multOf(h), sell=dirOf(h)>0?phase==="exit":phase==="entry";
+  const a=number4(f[isFut(h)?"futFee":h.market==="US"?"usFee":"twFee"]), b=number4(f[isFut(h)?"futTax":h.market==="US"?"usTax":"twTax"]);
+  if(a===null||a<0||((sell||isFut(h))&&(b===null||b<0)))return {amount:null,kind:"未知"};
+  return {amount:(isFut(h)?a*qty:h.market==="US"?a:notional*a/100)+((sell||isFut(h))?notional*b/100:0),kind:"估算"};
+}
+function money4(n){return Number.isFinite(n)?"NT$ "+Math.round(n).toLocaleString("zh-TW"):"—";}
+function metric4(label,value){return '<div class="v4-metric"><span>'+esc(label)+'</span><strong>'+esc(value)+'</strong></div>';}
+function date4(ts=Date.now()){return wallClock("Asia/Taipei",new Date(ts)).date;}
+function dateParse4(s){const m=String(s||"").match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})/);return m?m[1]+"-"+m[2].padStart(2,"0")+"-"+m[3].padStart(2,"0"):"";}
+function valuation4(){
+  let long=0,derivative=0,exposure=0,unreal=0,missing=0,delayed=0;const pieces=[];
+  for(const h of holdings){
+    const q=liveQuotes[h.symbol],meta=liveMeta[h.symbol],rate=h.market==="US"?validFx4():1;
+    const trueQuote=q>0&&meta?.quoteTime&&!meta.referenceOnly&&meta.source!=="local-cache"&&Date.now()-meta.quoteTime<96*3600000;
+    if(!trueQuote||!(rate>0))missing++;else if(meta.delayed||meta.stale||liveStale[h.symbol])delayed++;
+    if(!(q>0)||!(rate>0))continue;
+    const v=q*posQty(h)*multOf(h)*rate,pnl=dirOf(h)*(q-avgCost(h))*posQty(h)*multOf(h)*rate;
+    const l=!isFut(h)&&dirOf(h)>0;
+    if(l)long+=v;else derivative+=pnl;
+    exposure+=v;unreal+=pnl;pieces.push({h,v,l});
+  }
+  const cash=cash4();return {cash,long,derivative,exposure,unreal,missing,delayed,pieces,equity:cash===null?null:cash+long+derivative};
+}
+function snapshot4(manual=false){
+  if(!accountLoaded||!cashEnabled4()||portfolioV4.cashIncomplete){if(manual)alert("請先設定並核對現金；有未完整記帳的交易時，先以現金更正及核對完成。");return false;}
+  const v=valuation4();
+  if(v.missing){if(manual)alert("有標的沒有可靠成交價或匯率；不記錄資產。");return false;}
+  const row={date:date4(),ts:Date.now(),equity:v.equity,external:external4(),delayed:v.delayed>0};
+  const rows=portfolioV4.snapshots;const i=rows.findIndex(x=>x.date===row.date);
+  if(i>=0){if(!manual&&row.ts-rows[i].ts<15*60000)return false;rows[i]=row;}else rows.push(row);
+  rows.sort((a,b)=>a.date.localeCompare(b.date));portfolioV4.snapshots=rows.slice(-1826);saveAndSync(true,true);return true;
+}
+let nextCapture4=0;
+function maybeCapture4(){if(Date.now()<nextCapture4||!accountLoaded||loadingRemote||syncInFlight||pendingSync)return;nextCapture4=Date.now()+60000;if(!["Sat","Sun"].includes(wallClock("Asia/Taipei").day))snapshot4();}
+function perf4(rows){
+  if(!rows.length)return [];
+  let growth=1,valid=rows[0].equity>0,peak=1,dd=0;
+  return rows.map((r,i)=>{if(i){const p=rows[i-1];if(p.equity<=0||!valid)valid=false;else{growth*=1+(r.equity-p.equity-(r.external-p.external))/p.equity;if(growth<0)valid=false;}}
+    if(valid){peak=Math.max(peak,growth);dd=Math.max(dd,1-growth/peak);}
+    return {date:r.date,time:r.ts,value:valid?(growth-1)*100:null,dd:valid?dd*100:null};
+  });
+}
+function periodPnl4(rows,start){const last=rows.at(-1),base=rows.filter(r=>r.date<start).at(-1);return last&&base&&last.date>=start?last.equity-base.equity-(last.external-base.external):null;}
+function draw4(canvas,series,{percent=false}={}){
+  if(!canvas||canvas.hidden)return;
+  const w=Math.max(200,canvas.clientWidth||400),h=canvas.clientHeight||140,dpr=Math.min(2,window.devicePixelRatio||1),ctx=canvas.getContext("2d");if(!ctx)return;
+  canvas.width=w*dpr;canvas.height=h*dpr;ctx.scale(dpr,dpr);ctx.clearRect(0,0,w,h);
+  const points=series.flatMap(s=>s.points.filter(p=>Number.isFinite(p.value)&&Number.isFinite(p.time)));
+  ctx.font="11px sans-serif";ctx.fillStyle="#94a3b8";
+  if(!points.length){ctx.fillText("尚無足夠資料",15,25);return;}
+  let lo=Math.min(...points.map(p=>p.value)),hi=Math.max(...points.map(p=>p.value)),start=Math.min(...points.map(p=>p.time)),end=Math.max(...points.map(p=>p.time));
+  if(lo===hi){lo-=Math.max(1,Math.abs(lo)*.01);hi+=Math.max(1,Math.abs(hi)*.01);}
+  const x=t=>65+(t-start)/(end-start||1)*(w-79),y=v=>10+(hi-v)/(hi-lo)*(h-42);
+  for(let i=0;i<4;i++){const v=lo+(hi-lo)*i/3;ctx.strokeStyle="#334155";ctx.beginPath();ctx.moveTo(65,y(v));ctx.lineTo(w-14,y(v));ctx.stroke();ctx.fillStyle="#94a3b8";ctx.fillText(percent?v.toFixed(1)+"%":Math.abs(v)>1000?(v/1000).toFixed(1)+"k":v.toFixed(1),2,y(v)+4);}
+  for(const s of series){ctx.strokeStyle=s.color;ctx.fillStyle=s.color;ctx.lineWidth=1.6;ctx.beginPath();let pen=false;for(const p of s.points){if(!Number.isFinite(p.value)||!Number.isFinite(p.time)){pen=false;continue;}if(!pen){ctx.moveTo(x(p.time),y(p.value));pen=true;}else ctx.lineTo(x(p.time),y(p.value));}ctx.stroke();const last=s.points.filter(p=>Number.isFinite(p.value)).at(-1);if(last){ctx.beginPath();ctx.arc(x(last.time),y(last.value),2.5,0,Math.PI*2);ctx.fill();}}
+  ctx.fillStyle="#94a3b8";const format=t=>new Date(t).toLocaleDateString("zh-TW",{month:"numeric",day:"numeric",timeZone:"Asia/Taipei"});ctx.fillText(format(start),65,h-8);ctx.fillText(format(end),Math.max(65,w-55),h-8);
+}
+const colors4=["#60a5fa","#f87171","#34d399","#fbbf24","#a78bfa","#22d3ee","#fb923c","#e879f9","#94a3b8"];
+function renderAllocation4(v){
+  const mode=el4("allocationMode").value,group=new Map(),add=(key,value)=>{if(value>0)group.set(key,(group.get(key)||0)+value);};
+  for(const {h,v:value,l} of v.pieces){if(mode==="assets"){if(l)add(h.market==="US"?"美股市值":"台股市值",value);}else add(mode==="symbol"?h.name||h.symbol:mode==="industry"?h.industry||"未分類":mode==="side"?isFut(h)?(dirOf(h)>0?"期貨多":"期貨空"):(dirOf(h)>0?"股票多":"股票空"):isFut(h)?"期貨":h.market==="US"?"美股":"台股",value);}
+  if(mode==="assets"&&v.cash>0)add("現金與保證金本金",v.cash);
+  const rows=[...group].sort((a,b)=>b[1]-a[1]),sum=rows.reduce((n,r)=>n+r[1],0);let cursor=0;
+  const stops=rows.map((r,i)=>{const next=cursor+r[1]/sum*100,s=colors4[i%colors4.length]+" "+cursor+"% "+next+"%";cursor=next;return s;});
+  el4("allocationRing").style.background=stops.length?"conic-gradient("+stops.join(",")+")":"#334155";
+  el4("allocationRing").innerHTML="<span>"+(sum?"100%":"尚無資料")+"</span>";
+  el4("allocationLegend").innerHTML=rows.map(([k,value],i)=>'<div class="v4-legend"><i style="background:'+colors4[i%colors4.length]+'"></i><span>'+esc(k)+'</span><b>'+ (value/sum*100).toFixed(1)+'%</b></div>').join("");
+  el4("allocationHint").textContent=(mode==="assets"?"正現金及股票多單市值配置；不把衍生品名目價值計入資產，現金負值與衍生損益未入此圖。":"絕對名目曝險（含期貨及空單），不是資產權重。")+(v.missing?" 部分資料不足。":"");
+}
+function renderTrade4(){
+  const days=Number(el4("tradePeriod").value),cut=days?date4(Date.now()-days*86400000):"",r=realizedList.filter(x=>!cut||dateParse4(x.date)>=cut);
+  const all=r.map(x=>number4(x.pnlTwd)).filter(Number.isFinite),net=r.map(x=>number4(x.netPnlTwd)).filter(Number.isFinite),wins=all.filter(x=>x>0),losses=all.filter(x=>x<0),sum=a=>a.reduce((n,x)=>n+x,0);
+  const p=perf4(portfolioV4.snapshots),draw=p.at(-1)?.dd;
+  el4("tradeMetrics").innerHTML=[["交易筆數",r.length],["毛損益",money4(sum(all))],["勝率（毛）",all.length?(100*wins.length/all.length).toFixed(1)+"%":"—"],["獲利因子（毛）",losses.length?(sum(wins)/-sum(losses)).toFixed(2):"—"],["平均獲利",wins.length?money4(sum(wins)/wins.length):"—"],["平均虧損",losses.length?money4(sum(losses)/losses.length):"—"],["最大單筆獲利",wins.length?money4(Math.max(...wins)):"—"],["最大回撤（已記錄期間）",Number.isFinite(draw)?draw.toFixed(2)+"%":"—"],["完整費用／匯率資料之淨損益",net.length?money4(sum(net)):"—"]].map(x=>metric4(...x)).join("");
+  el4("tradeHint").textContent="毛損益維持舊算法；淨損益僅 "+net.length+"/"+r.length+" 筆具有完整費用及匯率（含估算）資料。勝率按平倉紀錄，回撤為資金流調整日快照估計，非逐筆回撤。";
+  const monthly={};for(const x of r){const month=dateParse4(x.date).slice(0,7);if(month)monthly[month]=(monthly[month]||0)+(number4(x.pnlTwd)||0);}
+  const max=Math.max(1,...Object.values(monthly).map(Math.abs));el4("monthlyPnl").innerHTML=Object.entries(monthly).sort((a,b)=>b[0].localeCompare(a[0])).map(([m,v])=>'<div class="v4-month"><span>'+esc(m)+'</span><div class="bar"><i style="width:'+Math.abs(v)/max*100+'%;background:'+(v>=0?"#f87171":"#34d399")+'"></i></div><b>'+money4(v)+'</b></div>').join("")||"尚無交易紀錄";
+}
+function renderWatch4(){
+  const rows=portfolioV4.watchlist.slice(),sort=el4("watchSort").value,change=h=>liveQuotes[h.symbol]>0&&livePrev[h.symbol]>0?(liveQuotes[h.symbol]/livePrev[h.symbol]-1)*100:null,vol=h=>isTwStock(h)?regularLotsStore[qsymOf(h)]?.total??null:marketDetails[h.symbol]?.volume??null;
+  rows.sort((a,b)=>sort==="change"?(change(b)??-Infinity)-(change(a)??-Infinity):sort==="volume"?a.market.localeCompare(b.market)||(vol(b)??-1)-(vol(a)??-1):sort==="group"?String(a.group||"").localeCompare(String(b.group||"")):String(a.name||a.qsym).localeCompare(String(b.name||b.qsym)));
+  const html=rows.map(h=>'<tr><td>'+esc(h.group||"未分類")+'</td><td>'+esc(h.name||h.qsym)+' · '+esc(h.qsym)+'</td><td title="'+esc(quoteLabel(h.symbol))+'">'+(liveQuotes[h.symbol]>0?liveQuotes[h.symbol].toFixed(2):"—")+' '+esc(compactQuoteStatus(h.symbol)||"")+'</td><td>'+(change(h)===null?"—":fmtPct(change(h)))+'</td><td>'+(vol(h)===null?"—":vol(h).toLocaleString()+" "+chartVolumeUnit(h))+'</td><td><button data-watch-chart="'+esc(h.symbol)+'" class="btn-primary">走勢</button> <button data-watch-remove="'+esc(h.symbol)+'">刪除</button></td></tr>').join("")||'<tr><td colspan="6">尚無自選股</td></tr>';
+  const node=el4("watchRows");if(node.dataset.html!==html){node.dataset.html=html;node.innerHTML=html;}
+}
+function renderPortfolio4(){
+  if(!el4("portfolioPanel"))return;
+  const v=valuation4(),r=portfolioV4.snapshots,last=r.at(-1),today=date4(),day=new Date(today+"T12:00:00+08:00"),monday=new Date(day.getTime()-((day.getUTCDay()+6)%7)*86400000),eq=v.missing||portfolioV4.cashIncomplete?null:v.equity;
+  el4("portfolioMetrics").innerHTML=[["估算總資產",money4(eq)],["股票多單市值",money4(v.missing?null:v.long)],["現金及保證金本金",money4(v.cash)],["空單／期貨未實現（毛）",money4(v.missing?null:v.derivative)],["日損益",money4(periodPnl4(r,today))],["本週損益",money4(periodPnl4(r,date4(monday.getTime())))],["本月損益",money4(periodPnl4(r,today.slice(0,7)+"-01"))],["今年損益",money4(periodPnl4(r,today.slice(0,4)+"-01-01"))],["累計淨入金／出金",money4(external4())]].map(x=>metric4(...x)).join("");
+  el4("portfolioHint").textContent=(!cashEnabled4()?"尚未設定起始現金，不會產生虛構總資產或歷史績效。":portfolioV4.cashIncomplete?"現金記帳有缺項；核對券商餘額後按現金更正並確認完整。":v.missing?"有 "+v.missing+" 檔缺可靠報價或匯率，暫不計總資產。":"總資產為現金本金＋股票多單市值＋空單／期貨未實現毛損益，"+(v.delayed?"含延遲或近期成交價。":"依目前可取得成交價估算。"))+" 期貨保證金、未扣未來平倉費及非台幣現金匯率風險不會自動推估。";
+  const period=Number(el4("equityPeriod").value),cut=period?date4(Date.now()-period*86400000):"",shown=r.filter(x=>!cut||x.date>=cut);
+  draw4(el4("equityCanvas"),[{color:colors4[0],points:shown.map(x=>({time:x.ts,value:x.equity}))}]);
+  el4("equityCaption").textContent=r.length?"自 "+r[0].date+" 開始，每日最後一次有效快照；僅開網頁時更新。最近 "+last.date+(last.delayed?"（含延遲報價）":"")+"，日週月年損益扣除外部金流，沒有比較基準則留空。":"尚無資產快照，請先啟用追蹤。";
+  renderAllocation4(v);renderTrade4();renderWatch4();if(benchmarkData)renderBenchmark4();
+  const types={deposit:"入金",withdraw:"出金",dividend:"現金股利",expense:"費用",correction:"現金更正",entry:"開倉／買入",exit:"平倉／賣出"};
+  const l=el4("cashLedgerRows");const key=JSON.stringify(portfolioV4.ledger);if(l.dataset.key!==key){l.dataset.key=key;l.innerHTML=portfolioV4.ledger.slice(-100).reverse().map(x=>'<tr><td>'+date4(x.ts)+'</td><td>'+esc(types[x.type]||x.type)+'</td><td>'+money4(x.amount)+'</td><td>'+esc(x.note)+'</td></tr>').join("")||'<tr><td colspan="4">尚無現金紀錄</td></tr>';}
+}
+function renderBenchmark4(){
+  const perf=perf4(portfolioV4.snapshots).filter(x=>Number.isFinite(x.value));
+  const maps=benchmarkData.map((d,i)=>new Map((d?.bars||[]).filter(b=>b.close>0).map(b=>[wallClock(i===0?"Asia/Taipei":"America/New_York",new Date(b.time*1000)).date,b.close])));
+  const available=maps.map((m,i)=>({m,i})).filter(x=>perf.some(p=>x.m.has(p.date)));
+  let base=perf.find(p=>available.length&&available.every(x=>x.m.has(p.date))&&p.value>-100);
+  const lines=[];if(base){
+    const rows=perf.filter(x=>x.date>=base.date);
+    lines.push({color:colors4[0],points:rows.map(x=>({time:Date.parse(x.date+"T00:00:00Z"),value:((1+x.value/100)/(1+base.value/100)-1)*100}))});
+    for(const {m,i} of available){const price=m.get(base.date);lines.push({color:colors4[i+1],points:[...m].filter(([date])=>date>=base.date&&date<=rows.at(-1).date).map(([date,close])=>({time:Date.parse(date+"T00:00:00Z"),value:(close/price-1)*100}))});}
+  }
+  el4("benchmarkCanvas").hidden=false;draw4(el4("benchmarkCanvas"),lines,{percent:true});
+  el4("benchmarkStatus").textContent="藍：組合（現金流調整近似）／紅：台灣加權／綠：S&P 500。"+(base?"共同基準日 "+base.date+"。":"沒有共同基準日，暫不繪圖。")+"指數為原幣價格報酬，不含股息及外匯；"+(lines.length<3?"部分基準無共同日期或資料不可用。":"資料可能延遲。");
+}
+function syncV4Inputs(){
+  if(!el4("cashStartForm"))return;
+  el4("openingCash").value=portfolioV4.openingCash??"";el4("openingCash").disabled=cashEnabled4();el4("cashStartForm").querySelector("button").disabled=cashEnabled4();
+  for(const input of el4("feeForm").querySelectorAll("input"))input.value=portfolioV4.fees[input.name]??"";
+}
+function editIndustry4(symbol){const h=holdings.find(x=>x.symbol===symbol);if(!h||!accountLoaded)return;const value=prompt("產業分類（可自行輸入）",h.industry||"");if(value!==null){h.industry=value.trim().slice(0,60);saveAndSync(false,true);}}
+window.editIndustry4=editIndustry4;
+function setupV4(){
+  const guard=()=>{if(accountLoaded)return true;alert("請先成功載入帳號資料。");return false;};
+  el4("portfolioSettingsToggle").onclick=()=>{el4("portfolioSettings").open=!el4("portfolioSettings").open;};
+  el4("captureSnapshot").onclick=()=>snapshot4(true);
+  for(const id of ["equityPeriod","allocationMode","tradePeriod","watchSort"])el4(id).onchange=renderPortfolio4;
+  el4("cashStartForm").onsubmit=e=>{e.preventDefault();if(!guard()||cashEnabled4())return;const n=number4(el4("openingCash").value);if(n===null)return;if(!confirm("確認起始現金及保證金本金不含持股市值與未實現損益？"))return;portfolioV4.openingCash=n;syncV4Inputs();saveAndSync(false,true);};
+  el4("cashFlowForm").onsubmit=e=>{e.preventDefault();if(!guard()||!cashEnabled4()){alert("請先設定起始現金");return;}const type=el4("cashFlowType").value,n=number4(el4("cashFlowAmount").value);if(n===null||(type!=="correction"&&n<=0)){alert("金額無效");return;}ledger4(type,["withdraw","expense"].includes(type)?-n:n,el4("cashFlowNote").value);if(type==="correction"&&portfolioV4.cashIncomplete&&confirm("是否確認目前現金本金已與券商核對，且所有缺漏均已補齊？"))portfolioV4.cashIncomplete=false;e.target.reset();saveAndSync(false,true);};
+  el4("feeForm").onsubmit=e=>{e.preventDefault();if(!guard())return;for(const input of e.target.querySelectorAll("input"))portfolioV4.fees[input.name]=number4(input.value);saveAndSync(false,true);};
+  el4("stockDividendBtn").onclick=()=>{if(!guard())return;const code=prompt("請輸入已有多單代號，例如 2330.TW");if(!code)return;const h=holdings.find(x=>!isFut(x)&&dirOf(x)>0&&(x.symbol===code.toUpperCase()||codeOf(x.symbol)===code.toUpperCase()));if(!h){alert("找不到多單");return;}const n=number4(prompt("實際入帳股票股利股數（不是張數）"));if(!(n>0))return;h.lots.push({id:uid(),cost:0,qty:n,date:todayStr(),feeOrig:0,entryRate:h.market==="US"?validFx4():1,feeKind:"實際/填報"});saveAndSync();};
+  el4("watchForm").onsubmit=e=>{e.preventDefault();if(!guard())return;const market=el4("watchMarket").value,qsym=buildSymbol(el4("watchSymbol").value.trim().toUpperCase(),market);if(!/^[A-Z0-9.^=+-]{1,24}$/.test(qsym)||portfolioV4.watchlist.some(x=>x.qsym===qsym)||portfolioV4.watchlist.length>=40){alert("代號無效、重複或已達40檔");return;}portfolioV4.watchlist.push({symbol:"W:"+qsym,qsym,market,name:el4("watchName").value.trim().slice(0,60),group:el4("watchGroup").value.trim().slice(0,40),lots:[]});e.target.reset();for(const s of Object.values(pollStates))s.next=0;saveAndSync();};
+  el4("watchRows").onclick=e=>{const c=e.target.closest("[data-watch-chart]"),d=e.target.closest("[data-watch-remove]");if(c)openChart(c.dataset.watchChart);if(d&&guard()&&confirm("移除自選股？")){portfolioV4.watchlist=portfolioV4.watchlist.filter(x=>x.symbol!==d.dataset.watchRemove);saveAndSync(false,true);}};
+  el4("benchmarkBtn").onclick=async()=>{const btn=el4("benchmarkBtn");if(portfolioV4.snapshots.length<2){el4("benchmarkStatus").textContent="至少需要兩個不同日期的有效資產快照。";return;}const gen=accountGeneration;btn.disabled=true;try{const rows=await Promise.all(["^TWII","^GSPC"].map(async symbol=>{try{const p=new URLSearchParams({action:"history",symbol,interval:"1d"}),r=await fetch(WORKER_URL+"?"+p,{signal:AbortSignal.timeout(35000)});return r.ok?await r.json():null;}catch{return null;}}));if(gen===accountGeneration){benchmarkData=rows;renderBenchmark4();}}finally{btn.disabled=false;}};
+  for(const id of ["chartOverlay","chartOsc"])el4(id).onchange=updateChartFromSamples;
+  el4("orderToggle").onclick=()=>{el4("orderPanel").hidden=!el4("orderPanel").hidden;updateChartFromSamples();};
+}
+
+// ---------- V4 技術分析與五檔 ----------
+function longChart4(i){return ["1d","1wk","1mo"].includes(i);}
+function step4(i){return ({"1m":60,"5m":300,"15m":900,"30m":1800,"60m":3600})[i]||60;}
+function sma4(a,n){let sum=0;return a.map((x,i)=>{sum+=x;if(i>=n)sum-=a[i-n];return i>=n-1?sum/n:null;});}
+function ema4(a,n){let v=null,seed=[];return a.map(x=>{if(!Number.isFinite(x))return null;if(v===null){seed.push(x);if(seed.length<n)return null;v=seed.reduce((s,k)=>s+k,0)/n;}else v+=2/(n+1)*(x-v);return v;});}
+function indicators4(bars,overlay,osc){
+  const a=bars.map(b=>b.close),main=[],sub=[],add=(dest,name,values,color)=>dest.push({name,color,points:values.map((value,i)=>({time:bars[i].time,value}))});
+  if(overlay==="ma")[5,10,20,60,120,240].forEach((n,i)=>add(main,"MA"+n,sma4(a,n),colors4[i]));
+  if(overlay==="boll"){const mid=sma4(a,20),sd=mid.map((m,i)=>m===null?null:Math.sqrt(a.slice(i-19,i+1).reduce((s,x)=>s+(x-m)**2,0)/20));add(main,"中線",mid,colors4[3]);add(main,"上軌",mid.map((m,i)=>m===null?null:m+sd[i]*2),colors4[0]);add(main,"下軌",mid.map((m,i)=>m===null?null:m-sd[i]*2),colors4[0]);}
+  if(osc==="kd"){let k=50,d=50;const ks=[],ds=[];bars.forEach((b,i)=>{if(i<8){ks.push(null);ds.push(null);return;}const rows=bars.slice(i-8,i+1),hi=Math.max(...rows.map(r=>r.high)),lo=Math.min(...rows.map(r=>r.low)),rsv=hi===lo?50:(b.close-lo)/(hi-lo)*100;k=2*k/3+rsv/3;d=2*d/3+k/3;ks.push(k);ds.push(d);});add(sub,"K",ks,colors4[3]);add(sub,"D",ds,colors4[0]);}
+  if(osc==="rsi"){let gain=0,loss=0;const values=a.map((x,i)=>{if(!i)return null;const diff=x-a[i-1],g=Math.max(diff,0),l=Math.max(-diff,0);if(i<=14){gain+=g;loss+=l;if(i<14)return null;gain/=14;loss/=14;}else{gain=(gain*13+g)/14;loss=(loss*13+l)/14;}return loss===0?(gain===0?50:100):100-100/(1+gain/loss);});add(sub,"RSI14",values,colors4[4]);}
+  if(osc==="macd"){const fast=ema4(a,12),slow=ema4(a,26),dif=fast.map((x,i)=>x===null||slow[i]===null?null:x-slow[i]),signal=ema4(dif,9);add(sub,"DIF",dif,colors4[3]);add(sub,"MACD 訊號",signal,colors4[0]);add(sub,"柱值",dif.map((v,i)=>v===null||signal[i]===null?null:v-signal[i]),colors4[2]);}
+  if(osc==="bias")[6,12,24].forEach((n,i)=>{const ma=sma4(a,n);add(sub,"BIAS"+n,ma.map((v,i)=>v===null?null:(a[i]/v-1)*100),colors4[i]);});
+  return {main,sub};
+}
+function renderIndicators4(v,bars){
+  for(const s of v.indicatorLines||[])v.chart.removeSeries(s);v.indicatorLines=[];
+  const overlay=el4("chartOverlay").value,osc=el4("chartOsc").value,active=overlay!=="none"||osc!=="none";
+  el4("indicatorPanel").hidden=!active;if(!active)return;
+  if(v.interval==="line"){el4("indicatorValues").textContent="請切換至 K 線週期計算技術指標。";draw4(el4("indicatorCanvas"),[]);return;}
+  const data=indicators4(bars,overlay,osc),L=window.LightweightCharts,notes=[];
+  for(const s of data.main){const pts=s.points.filter(p=>Number.isFinite(p.value));if(pts.length){const line=v.chart.addSeries(L.LineSeries,{color:s.color,lineWidth:1,title:s.name,priceLineVisible:false,lastValueVisible:false});line.setData(pts);v.indicatorLines.push(line);notes.push(s.name+" "+pts.at(-1).value.toFixed(2));}else notes.push(s.name+" 資料不足");}
+  for(const s of data.sub){const last=s.points.filter(p=>Number.isFinite(p.value)).at(-1);notes.push(s.name+" "+(last?last.value.toFixed(2):"資料不足"));}
+  el4("indicatorCanvas").hidden=osc==="none";if(osc!=="none")draw4(el4("indicatorCanvas"),data.sub.map(s=>({...s,points:s.points.map(p=>({...p,time:p.time*1000}))})));
+  el4("indicatorValues").textContent=notes.join("　")+"；週期以 K 棒數計。"+(bars.some(b=>b.sampled)?"含輪詢快照 K 棒（不完整）。":"依取得的歷史行情計算。");
+}
+function renderOrder4(h,bars){
+  if(el4("orderPanel").hidden)return;const d=marketDetails[h.symbol],p=liveQuotes[h.symbol],prev=livePrev[h.symbol],regular=regularLotsStore[qsymOf(h)];
+  const f=x=>Number.isFinite(x)?x.toFixed(2):"—";
+  const vol=isTwStock(h)?(regular?regular.total.toLocaleString()+" 張":"—"):d?.volume!=null?d.volume.toLocaleString()+" "+chartVolumeUnit(h):"—";
+  el4("chartStats").textContent="開 "+f(d?.open)+"　高 "+f(d?.high)+"　低 "+f(d?.low)+"　現價 "+f(p)+"　振幅 "+(d?.high>0&&d?.low>0&&prev>0?((d.high-d.low)/prev*100).toFixed(2)+"%":"—")+"　累計量 "+vol;
+  if(!d?.book?.some(r=>r.bid!==null||r.ask!==null)){el4("orderBook").innerHTML="目前資料來源未提供可用五檔";el4("orderStatus").textContent="不以猜測或成交快照填補委託簿。";return;}
+  el4("orderBook").innerHTML='<table class="v4-table"><thead><tr><th>買量</th><th>買價</th><th>賣價</th><th>賣量</th></tr></thead><tbody>'+d.book.map(r=>'<tr><td>'+(r.bidQty??"—")+'</td><td>'+f(r.bid)+'</td><td>'+f(r.ask)+'</td><td>'+(r.askQty??"—")+'</td></tr>').join("")+'</tbody></table>';
+  el4("orderStatus").textContent="資料來源回傳之五檔（"+chartVolumeUnit(h)+"），時間 "+(d.time?new Date(d.time).toLocaleString("zh-TW",{timeZone:"Asia/Taipei"}):"未知")+"；可能延遲，非保證即時委託簿。";
 }

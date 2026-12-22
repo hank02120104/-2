@@ -308,6 +308,45 @@
     .chart-credit a {color:#8fe9ff;}
     #chartInterval {max-width: 160px; width:auto;}
     @media(max-width:500px){ #quoteDialog {padding:12px;} #chartCanvas {height: clamp(170px, 36dvh, 300px);} .card-actions {flex-wrap:wrap;} }
+  
+    .v4-card {background:var(--card-bg);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:16px;}
+    .v4-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;}
+    .v4-head h2{font-size:18px}
+    .v4-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
+    .v4-metric{background:#101827;border:1px solid var(--border);border-radius:9px;padding:12px;min-width:0;}
+    [hidden]{display:none!important}
+    .v4-metric span{display:block;color:#a0afc4;font-size:12px;margin-bottom:5px}
+    .v4-metric strong{font-size:19px;overflow-wrap:anywhere}
+    .v4-duo{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:14px;margin-top:12px}
+    .v4-inset{border:1px solid var(--border);border-radius:9px;padding:14px;min-width:0}
+    .v4-inset h3{font-size:14px;margin-bottom:10px}
+    .v4-form{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:10px 0}
+    .v4-form label{display:grid;gap:4px;min-width:120px;flex:1;font-size:12px;color:#a0afc4}
+    .v4-form input,.v4-form select{width:100%;min-width:0}
+    .v4-note{color:#9badc4;font-size:12px;line-height:1.5;margin:7px 0}
+    .v4-table{width:100%;border-collapse:collapse;font-size:12px}
+    .v4-table td,.v4-table th{padding:7px 5px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+    .v4-table th{color:#9badc4;font-weight:normal}
+    .v4-table-wrap{overflow:auto;max-height:330px}
+    .v4-canvas{display:block;width:100%;height:190px}
+    .v4-alloc{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    #allocationRing{width:118px;height:118px;border-radius:50%;background:#29384e;display:grid;place-items:center;flex-shrink:0}
+    #allocationRing span{display:grid;place-items:center;background:var(--card-bg);border-radius:50%;width:82px;height:82px;text-align:center;font-size:11px;line-height:1.5}
+    #allocationLegend{flex:1;min-width:130px}
+    .v4-legend{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;margin:5px 0}.v4-legend i{width:9px;height:9px;border-radius:3px;flex:none}.v4-legend span{flex:1}
+    .v4-allocrow{display:flex;justify-content:space-between;gap:6px;font-size:12px;padding:4px 0}
+    .v4-dot{display:inline-block;width:8px;height:8px;border-radius:3px;margin-right:6px}
+    .v4-month{display:grid;grid-template-columns:65px 1fr 90px;gap:8px;align-items:center;font-size:12px;margin:6px 0}
+    .v4-month .bar{height:9px;border-radius:3px;background:#27374c;overflow:hidden}
+    .v4-month .bar i{display:block;height:100%}
+    .v4-card details{margin:10px 0;} .v4-card summary{cursor:pointer;color:#8fe9ff;font-size:13px}
+    .v4-order{display:grid;grid-template-columns:1fr;gap:8px;font-size:12px}
+    .v4-order table{width:100%;border-collapse:collapse}.v4-order td,.v4-order th{padding:3px;border-bottom:1px solid var(--border);text-align:right}
+    #indicatorCanvas{height:120px;width:100%;display:block}
+    .v4-toolbar{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-top:8px}
+    .v4-toolbar select{width:auto;max-width:170px}
+    #chartStats{font-size:12px;color:#c6d4e8;line-height:1.6;margin:8px 0}
+    @media(max-width:760px){.v4-duo{grid-template-columns:1fr}.v4-metric strong{font-size:16px}.v4-card{padding:12px}}
   </style>
 </head>
 <body>
@@ -355,6 +394,26 @@
     </div>
   </div>
 
+
+  <section class="v4-card" id="portfolioPanel">
+    <div class="v4-head"><h2>資產與績效</h2><div class="v4-toolbar"><button class="btn-primary" id="captureSnapshot">記錄資產</button><button class="btn-primary" id="portfolioSettingsToggle">現金／成本設定</button></div></div>
+    <div class="v4-grid" id="portfolioMetrics"></div>
+    <p class="v4-note" id="portfolioHint"></p>
+    <div class="v4-duo">
+      <div class="v4-inset"><div class="v4-head"><h3>歷史資產曲線</h3><select id="equityPeriod" aria-label="期間"><option value="30">近 30 日</option><option value="90">近 90 日</option><option value="365">近一年</option><option value="0">全部</option></select></div><canvas id="equityCanvas" class="v4-canvas" aria-label="歷史資產曲線"></canvas><p class="v4-note" id="equityCaption"></p>
+        <div class="v4-toolbar"><button class="btn-primary" id="benchmarkBtn">比較加權指數／S&P 500</button></div><canvas id="benchmarkCanvas" class="v4-canvas" hidden aria-label="指數績效比較"></canvas><p class="v4-note" id="benchmarkStatus"></p>
+      </div>
+      <div class="v4-inset"><div class="v4-head"><h3>持股配置</h3><select id="allocationMode" aria-label="配置維度"><option value="symbol">個股曝險</option><option value="market">市場曝險</option><option value="industry">產業曝險</option><option value="side">多空曝險</option><option value="assets">現金／資產</option></select></div><div class="v4-alloc"><div id="allocationRing"><span>尚無資料</span></div><div id="allocationLegend"></div></div><p class="v4-note" id="allocationHint"></p></div>
+    </div>
+    <details id="portfolioSettings"><summary>現金、資金進出及交易成本設定</summary>
+      <form id="cashStartForm" class="v4-form"><label>啟用資產追蹤：起始可用現金及保證金本金（NTD）<input id="openingCash" type="number" step="any" required placeholder="不含持股市值及未實現損益"></label><button class="btn-primary" type="submit">設定起始現金</button></form>
+      <p class="v4-note" id="cashModelHint">以手動輸入之現金本金為起點，新交易自動記帳；不推算舊交易資金流。空單擔保、本金及期貨保證金請包含於起始現金，勿重複計入未實現損益。</p>
+      <form id="cashFlowForm" class="v4-form"><label>類型<select id="cashFlowType"><option value="deposit">入金</option><option value="withdraw">出金</option><option value="dividend">現金股利（實收）</option><option value="expense">借券／融券／其他費用</option><option value="correction">現金更正（正負）</option></select></label><label>金額（NTD）<input id="cashFlowAmount" type="number" step="any" required></label><label>備註<input id="cashFlowNote" placeholder="選填"></label><button class="btn-primary" type="submit">記錄</button><button type="button" class="btn-primary" id="stockDividendBtn">登記股票股利</button></form>
+      <div class="v4-table-wrap"><table class="v4-table"><thead><tr><th>日期</th><th>類型</th><th>金額（NTD）</th><th>備註</th></tr></thead><tbody id="cashLedgerRows"></tbody></table></div>
+      <form id="feeForm" class="v4-form"><label>台股手續費率 %<input name="twFee" type="number" min="0" max="100" step="0.000001" placeholder="依券商填寫"></label><label>台股賣出稅率 %<input name="twTax" type="number" min="0" max="100" step="0.000001"></label><label>美股每筆固定費 USD<input name="usFee" type="number" min="0" step="any"></label><label>美股賣出費率 %<input name="usTax" type="number" min="0" max="100" step="0.000001"></label><label>期貨每口手續費 NTD<input name="futFee" type="number" min="0" step="any"></label><label>期貨交易稅率 %<input name="futTax" type="number" min="0" max="100" step="0.000001"></label><button class="btn-primary" type="submit">儲存費率</button></form>
+      <p class="v4-note">費率依券商及商品自行設定，未填視為未知而非免收；每筆交易亦可輸入實際費用總額。舊紀錄不追溯重算，不同 ETF、當沖、特殊商品的稅費請手動覆蓋。</p>
+    </details>
+  </section>
   <div class="form-card">
     <h3 style="font-size: 16px;">新增持股 <span style="font-size: 12px; color: var(--muted); font-weight: normal;">（同一檔股票會自動合併成本）</span></h3>
     <form id="addForm">
@@ -392,6 +451,9 @@
           <input type="number" id="futMult" step="any" min="0" placeholder="每點價值 (NT$)">
           <input type="number" id="futQty" step="1" min="0" placeholder="口數">
         </div>
+        <input type="text" id="tradeIndustry" placeholder="產業分類（選填）">
+        <input type="number" min="0" step="any" id="tradeFee" placeholder="本筆實際費稅（原幣，選填）">
+        <input type="number" min="0" step="any" id="tradeFx" placeholder="美股成交匯率（選填）">
         <button type="submit" class="btn-add" disabled>加入投資組合</button>
       </div>
       <div class="form-hint" id="lookupHint">💡 台股輸入代號後會自動帶出名稱；查不到時請自行輸入。</div>
@@ -413,7 +475,7 @@
           <th>賣出價格</th>
           <th>股數</th>
           <th>已實現損益 (原幣)</th>
-          <th>已實現損益 (NT)</th>
+          <th>已實現損益 (NT)</th><th>完整成本淨損益 (NT)</th>
           <th>操作</th>
         </tr>
       </thead>
@@ -421,6 +483,16 @@
     </table>
   </div>
 
+  <section class="v4-card" id="tradeStatsPanel">
+    <div class="v4-head"><h2>交易績效分析</h2><select id="tradePeriod" aria-label="交易績效期間"><option value="0">全部交易</option><option value="30">近30日</option><option value="90">近90日</option><option value="365">近一年</option></select></div>
+    <div id="tradeMetrics" class="v4-grid"></div><p class="v4-note" id="tradeHint"></p>
+    <div class="v4-inset"><h3>每月已實現損益（NTD）</h3><div id="monthlyPnl"></div></div>
+  </section>
+  <section class="v4-card" id="watchPanel">
+    <div class="v4-head"><h2>自選股</h2><select id="watchSort" aria-label="排序"><option value="name">名稱</option><option value="change">漲跌幅</option><option value="volume">成交量（同市場內）</option><option value="group">群組</option></select></div>
+    <form id="watchForm" class="v4-form"><label>市場<select id="watchMarket"><option value="TW">上市</option><option value="TWO">上櫃</option><option value="US">美股</option></select></label><label>代號<input id="watchSymbol" required placeholder="2330 / NVDA"></label><label>名稱<input id="watchName" placeholder="選填"></label><label>群組<input id="watchGroup" placeholder="例如 AI／金融"></label><button class="btn-primary" type="submit">加入自選</button></form>
+    <div class="v4-table-wrap"><table class="v4-table"><thead><tr><th>群組</th><th>標的</th><th>現價</th><th>漲跌幅</th><th>累計量</th><th>操作</th></tr></thead><tbody id="watchRows"></tbody></table></div>
+  </section>
   <div class="ticker-bar">
     <div class="ticker-track" id="tickerTrack"></div>
   </div>
@@ -433,19 +505,26 @@
           <option value="line">當日分時</option>
           <option value="1m">1 分 K</option>
           <option value="5m">5 分 K</option>
-          <option value="1d">日 K（3 個月）</option>
+          <option value="15m">15 分 K</option><option value="30m">30 分 K</option><option value="60m">60 分 K</option><option value="1d">日 K</option><option value="1wk">週 K</option><option value="1mo">月 K</option>
         </select>
         <button class="btn-primary" id="chartFit" type="button">完整走勢</button>
         <button class="btn-primary" id="chartClose" type="button">關閉</button>
       </div>
     </div>
+    <div class="v4-toolbar">
+      <select id="chartOverlay" aria-label="主圖指標"><option value="none">主圖指標：無</option><option value="ma">MA5 / 10 / 20 / 60 / 120 / 240</option><option value="boll">布林通道 20,2</option></select>
+      <select id="chartOsc" aria-label="副圖指標"><option value="none">副圖指標：無</option><option value="kd">KD (9,3,3)</option><option value="rsi">RSI (14)</option><option value="macd">MACD (12,26,9)</option><option value="bias">BIAS (6/12/24)</option></select>
+      <button class="btn-primary" id="orderToggle" type="button">最佳五檔</button>
+    </div>
     <div id="chartReadout" aria-live="off"></div>
     <div id="chartCanvas"></div>
+    <div id="indicatorPanel" hidden><canvas id="indicatorCanvas" aria-label="技術指標"></canvas><p class="v4-note" id="indicatorValues"></p></div>
+    <div id="orderPanel" hidden><div id="chartStats"></div><div class="v4-order" id="orderBook"></div><p class="v4-note" id="orderStatus"></p></div>
     <p id="chartLegend"></p>
     <p id="chartStatus" role="status"></p>
     <p class="chart-credit">圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a></p>
   </dialog>
   <!-- 帶版本號引入腳本，防手機瀏覽器快取 -->
-  <script src="app.js?v=3.4.0"></script>
+  <script src="app.js?v=4.0.0"></script>
 </body>
 </html>
