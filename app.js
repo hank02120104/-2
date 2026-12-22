@@ -9,20 +9,21 @@ let currentAccount = urlParams.get("account") || localStorage.getItem("currentAc
 let holdings = [];
 let realizedList = [];
 let usdTwdRate = 32.25;
+let fxReceived=false;
 let liveQuotes = {}; // 最新價
 let livePrev = {};   // 前一日收盤價 (算今日漲跌幅用)
 let liveMeta = {};   // 每檔最近一次更新：{ ts, delayed }
 let liveStale = {};  // true = 目前顯示的不是即時成交價 (昨收 / 延遲價)
 let expandedSet = new Set(); // 目前展開「分批成本」的股票
 
-let countdownSeconds = 60;
-let retryTimer = null;       // 抓不到報價時的快速重試
+let countdownSeconds = 3;
 let lastFetchAt = 0;
-let staleRetriesLeft = 2;    // 剛開頁面 / 手動更新時，只有非即時價也會多試幾次
 let timerInterval = null;
 
 // 若上次同步失敗，先重試同步，避免被雲端舊資料覆蓋
 let pendingSync = false;
+let accountGeneration=0, dataRevision=0, loadingRemote=false;
+let syncInFlight=0, accountLoaded=false;
 
 // ---------- 小工具 ----------
 function uid() {
@@ -128,16 +129,17 @@ function loadSavedQuotes() {
       if (v && v.d === today && v.p > 0) {
         liveQuotes[sym] = v.p;
         if (v.prev > 0) livePrev[sym] = v.prev;
-        liveStale[sym] = false;
+        liveStale[sym] = true;
+        liveMeta[sym] = {quoteTime: v.t || null, source:"local-cache", fetchedAt:0, stale:true};
       }
     }
   } catch (e) {}
 }
 
-function saveQuote(symbol, price, prev) {
+function saveQuote(symbol, price, prev, quoteTime) {
   try {
     const saved = JSON.parse(localStorage.getItem("savedQuotes") || "{}");
-    saved[symbol] = { p: price, prev: prev || null, d: todayStr() };
+    saved[symbol] = { p: price, prev: prev || null, d: todayStr(), t:quoteTime || null };
     localStorage.setItem("savedQuotes", JSON.stringify(saved));
   } catch (e) {}
 }
@@ -155,20 +157,21 @@ document.addEventListener("DOMContentLoaded", async () => {
   // 1. 載入雲端資料
   await loadDataFromRemote();
 
-  // 2. 載入即時報價
-  await fetchData();
-
-  // 3. 啟動計時器
+  // 各市場非同步載入，互不等待；先啟動計時器與事件。
   startCountdown();
+  fetchData();
 
-  // 手機切回分頁 / 螢幕解鎖時，計時器常被系統暫停，回來就馬上更新
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && Date.now() - lastFetchAt > 30000) {
-      staleRetriesLeft = 2;
-      countdownSeconds = 60;
-      refreshAll();
+    if (!document.hidden) {
+      for(const state of Object.values(pollStates)) state.next=0;
+      fetchData(); refreshCloud(); if(chartView) loadChartHistory();
+    } else {
+      document.getElementById("countdownText").textContent="背景暫停";
     }
   });
+  document.getElementById("quoteDialog").addEventListener("close",disposeChart);
+  document.getElementById("chartClose").addEventListener("click",()=>{disposeChart();document.getElementById("quoteDialog").close();});
+  document.getElementById("chartInterval").addEventListener("change",()=>{ if(chartView && window.LightweightCharts){chartView.interval=document.getElementById("chartInterval").value; resetChart(); loadChartHistory();} });
 });
 
 // ---------- 表單：代號 / 名稱自動帶入 ----------
@@ -371,6 +374,7 @@ function setupFormEvents() {
   if (!form) return;
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if(!accountLoaded)return;
 
     // 送出時：取消所有進行中的查詢，絕不等待查詢結果
     clearTimeout(lookupTimer);
@@ -427,7 +431,14 @@ async function switchAccount() {
     return;
   }
 
+  if(syncInFlight || pendingSync){alert("請先完成目前帳號的雲端同步，再切換帳號。");return;}
+  accountGeneration++;
+  if(chartView) {disposeChart();document.getElementById("quoteDialog").close();}
   currentAccount = newAccount;
+  accountLoaded=false;
+  document.querySelector("#addForm button[type=submit]").disabled=true;
+  holdings=[];realizedList=[];renderAll();
+  for(const state of Object.values(pollStates)){state.next=0;state.slowAt=Date.now()+3000;state.missing=true;}
   pendingSync = false;
   liveQuotes = {};
   livePrev = {};
@@ -557,7 +568,10 @@ function deleteRealized(id) {
 window.deleteRealized = deleteRealized;
 
 // ---------- 雲端資料 ----------
-async function loadDataFromRemote() {
+async function loadDataFromRemote(silent=false) {
+  const generation=accountGeneration, revision=dataRevision;
+  if(loadingRemote===generation || pendingSync || syncInFlight) return;
+  loadingRemote=generation;
   try {
     const res = await fetch(`${WORKER_URL}?action=get_holdings&account=${encodeURIComponent(currentAccount)}&_=${Date.now()}`, { cache: "no-store" });
 
@@ -566,73 +580,67 @@ async function loadDataFromRemote() {
     }
 
     const data = await res.json();
+    if(generation!==accountGeneration || revision!==dataRevision || pendingSync || syncInFlight) return;
     const rawHoldings = Array.isArray(data.holdings) ? data.holdings : [];
     const needMigrate = rawHoldings.some(h => !Array.isArray(h.lots));
 
+    const oldSymbols=holdings.map(h=>h.symbol).join("|");
+    accountLoaded=true;
+    document.querySelector("#addForm button[type=submit]").disabled=false;
     holdings = normalizeHoldings(rawHoldings);
     realizedList = Array.isArray(data.realized) ? data.realized : [];
+    if(oldSymbols!==holdings.map(h=>h.symbol).join("|"))for(const st of Object.values(pollStates))st.next=0;
 
-    console.log("☁️ 雲端資料載入成功:", { account: currentAccount, holdings, realized: realizedList });
+
     renderAll();
 
     // 舊格式資料：自動轉成新格式並存回雲端，讓每批紀錄的 id 固定
     if (needMigrate && holdings.length > 0) saveAndSync(true);
   } catch (e) {
     console.error("❌ 讀取雲端失敗:", e);
-    alert(`無法讀取雲端資料，請檢查網路連線與 Cloudflare Worker。\n錯誤: ${e.message}`);
+    if(!silent && generation===accountGeneration) alert(`無法讀取雲端資料，請檢查網路連線與 Cloudflare Worker。\n錯誤: ${e.message}`);
     renderAll();
-  }
+  } finally {if(loadingRemote===generation) loadingRemote=false;}
 }
 
 // 重新整理全部資料 (同步優先 → 讀雲端 → 抓報價)
-async function refreshAll() {
-  if (pendingSync) {
-    await saveAndSync(true);
-    return;
-  }
-  await loadDataFromRemote();
-  await fetchData();
+async function refreshCloud(){
+  if(document.hidden || syncInFlight) return;
+  if(pendingSync) await saveAndSync(true);
+  else await loadDataFromRemote(true);
 }
-
-// 動態倒數計時器
-function startCountdown() {
-  if (timerInterval) clearInterval(timerInterval);
-  countdownSeconds = 60;
-
-  timerInterval = setInterval(async () => {
-    countdownSeconds--;
-    const countdownEl = document.getElementById("countdownText");
-    if (countdownEl) countdownEl.textContent = `${countdownSeconds} 秒後更新`;
-
-    if (countdownSeconds <= 0) {
-      countdownSeconds = 60;
-      await refreshAll();
-    }
-  }, 1000);
+let nextCloud=0;
+function startCountdown(){
+  if(timerInterval) clearInterval(timerInterval);
+  nextCloud=Date.now()+60000;
+  timerInterval=setInterval(()=>{
+    if(document.hidden) return;
+    const now=Date.now();
+    for(const market of Object.keys(pollStates)) if(now>=pollStates[market].next) pollMarket(market);
+    if(now>=nextCloud){nextCloud=now+60000;refreshCloud();}
+    if(chartView && now>=chartView.nextHistory && !chartView.loading) loadChartHistory();
+    const el=document.getElementById("countdownText");
+    const active=Object.keys(pollStates).filter(k=>marketSymbols(k).length);
+    if(el) el.textContent=active.some(k=>pollStates[k].busy)?"行情查詢中":active.length?
+      `下次查詢 ${Math.max(0,Math.ceil((Math.min(...active.map(k=>pollStates[k].next))-now)/1000))} 秒`:"尚無持股";
+  },500);
 }
-
-// 手動刷新
-async function manualRefresh() {
-  const refreshBtn = document.querySelector(".btn-refresh");
-  if (refreshBtn) {
-    refreshBtn.disabled = true;
-    refreshBtn.textContent = "⏳ 更新中...";
-  }
-
-  countdownSeconds = 60;
-  staleRetriesLeft = 2;
-  await refreshAll();
-
-  if (refreshBtn) {
-    refreshBtn.disabled = false;
-    refreshBtn.textContent = "立即更新";
-  }
+async function refreshAll(){
+  await Promise.all([fetchData(),refreshCloud()]);
 }
-window.manualRefresh = manualRefresh;
+async function manualRefresh(){
+  const btn=document.querySelector(".btn-refresh"); if(btn) btn.disabled=true;
+  try {await refreshAll();if(chartView) await loadChartHistory();} finally {if(btn) btn.disabled=false;}
+}
+window.manualRefresh=manualRefresh;
 
 // 同步資料至 Cloudflare Worker
 async function saveAndSync(silent = false) {
+  if(!accountLoaded){alert("雲端資料尚未成功載入，為避免覆蓋舊資料，請重新整理網站。");return;}
+  dataRevision++;
   renderAll();
+  if(syncInFlight){pendingSync=true;return;}
+  const revision=dataRevision;syncInFlight++;
 
   const payload = {
     holdings: holdings,
@@ -652,8 +660,8 @@ async function saveAndSync(silent = false) {
     }
 
     const result = await res.json();
-    pendingSync = false;
-    console.log("☁️ 雲端同步成功:", result);
+    pendingSync = revision!==dataRevision;
+    console.log("☁️ 雲端同步成功");
   } catch (e) {
     pendingSync = true;
     console.error("❌ 同步到 Cloudflare 失敗:", e);
@@ -661,8 +669,9 @@ async function saveAndSync(silent = false) {
       alert(`⚠️ 雲端同步失敗！系統會在下次更新時自動重試。\n錯誤: ${e.message}`);
     }
     return;
-  }
+  } finally {syncInFlight--;}
 
+  if(pendingSync) return saveAndSync(true);
   await fetchData();
 }
 
@@ -675,102 +684,98 @@ function deleteStock(symbol) {
 window.deleteStock = deleteStock;
 
 // ---------- 抓取即時價格 ----------
-function applyQuote(symbol, price, prev, stale, delayed) {
-  if (!(price > 0)) return; // 價格為 0 或無效時，保留上次的價格
-  const now = Date.now();
-  const meta = liveMeta[symbol];
-  if (stale) {
-    if (!delayed) {
-      // 只有昨收 / 日資料：已經有價格就不覆蓋
-      if (liveQuotes[symbol] !== undefined) return;
-    } else if (meta && !meta.delayed && now - meta.ts < 3 * 60 * 1000) {
-      // 延遲價：3 分鐘內剛拿到過即時價，就不用延遲價蓋掉它
-      return;
-    }
-    // 其餘情況：延遲價仍比「完全不動」好，會更新並標示 (非即時)
-  }
-  liveQuotes[symbol] = price;
-  liveStale[symbol] = !!stale;
-  liveMeta[symbol] = { ts: now, delayed: !!stale };
-  if (prev) livePrev[symbol] = prev;
-  else delete livePrev[symbol];
-  if (!stale) saveQuote(symbol, price, prev);
+const pollStates=Object.fromEntries(["TW","US","FUT","FX"].map(k=>[k,{busy:false,next:0,slowAt:Date.now()+3000,failures:0,missing:false}]));
+function marketSymbols(k){
+  if(k==="FX") return holdings.some(h=>h.market==="US")?["USDTWD=X"]:[];
+  return [...new Set(holdings.filter(h=>k==="TW"?["TW","TWO"].includes(h.market):h.market===k).map(h=>k==="FUT"?h.fkey:qsymOf(h)).filter(Boolean))];
 }
-
-async function fetchData(attempt = 0) {
-  clearTimeout(retryTimer);
-  if (holdings.length === 0) {
-    renderAll();
-    return;
+function wallClock(zone,date=new Date()){
+  const parts=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:zone,weekday:"short",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(date).map(x=>[x.type,x.value]));
+  return {day:parts.weekday,min:Number(parts.hour)*60+Number(parts.minute),date:`${parts.year}-${parts.month}-${parts.day}`};
+}
+function tradingWindow(k,date=new Date()){
+  if(k==="FX")return false;
+  const {day,min}=wallClock(k==="US"?"America/New_York":"Asia/Taipei",date);
+  const weekday=!["Sat","Sun"].includes(day);
+  if(k==="US")return weekday&&min>=570&&min<960;
+  if(k==="TW")return weekday&&min>=540&&min<=810;
+  return (weekday&&((min>=525&&min<=825)||min>=900)) || (day!=="Sun"&&day!=="Mon"&&min<300);
+}
+function quoteLabel(symbol){
+  const m=liveMeta[symbol];
+  if(!m) return "尚無成交價";
+  const time=m.quoteTime?new Date(m.quoteTime).toLocaleString("zh-TW",{timeZone:"Asia/Taipei",hour12:false}):"時間未提供";
+  const source=({mis:"證交所",taifex:"期交所","mis-cache":"證交所暫存","mis-prev":"昨收","local-cache":"本機暫存","yahoo":"Yahoo","yahoo-delayed":"Yahoo 延遲",stooq:"Stooq",finmind:"FinMind 日資料"})[m.source]||m.source||"來源不明";
+  const status=m.referenceOnly?"參考價":m.delayed?"延遲／未驗證":m.stale||Date.now()-m.quoteTime>60000?"最近成交／非即時":"最新查得報價（非串流）";
+  return `${source} · ${status} · 資料時間 ${time}`;
+}
+function applyQuote(symbol, price, prev, info){
+  if(!(Number.isFinite(price)&&price>0))return false;
+  const m=liveMeta[symbol], qt=Number(info.quoteTime)||null;
+  if(m?.quoteTime && (!qt || qt<m.quoteTime || (qt===m.quoteTime && !m.delayed && info.delayed))) return false;
+  if(m && liveQuotes[symbol]>0 && !qt && !m.quoteTime && info.referenceOnly && !m.referenceOnly) return false;
+  const stale=!!info.stale||!!info.delayed||!qt||Date.now()-qt>60000;
+  liveQuotes[symbol]=price; liveStale[symbol]=stale;
+  liveMeta[symbol]={...info,quoteTime:qt,stale,fetchedAt:Date.now()};
+  if(prev>0) livePrev[symbol]=prev;
+  else if(!m || m.quoteTime!==qt) delete livePrev[symbol];
+  if(qt && !info.referenceOnly && ["mis","taifex","yahoo","yahoo-delayed"].includes(info.source)){
+    if(!info.delayed)saveQuote(symbol,price,prev,qt); recordSample(symbol,price,qt,info.cumulativeVolume);
   }
-
-  const symbols = [...new Set(holdings.filter(h => !isFut(h)).map(qsymOf))];
-  if (!symbols.includes("USDTWD=X")) symbols.push("USDTWD=X");
-  const futKeys = [...new Set(holdings.filter(isFut).map(h => h.fkey))];
-
-  // 股票 + 匯率
-  const stockTask = (async () => {
-    try {
-      const res = await fetch(
-        `${WORKER_URL}?symbols=${encodeURIComponent(symbols.join(","))}&_=${Date.now()}`,
-        { cache: "no-store", signal: AbortSignal.timeout(15000) }
-      );
-      if (!res.ok) return;
-      const data = await res.json();
-      (data.quoteResponse?.result || []).forEach(q => {
-        if (q.symbol === "USDTWD=X") {
-          usdTwdRate = q.regularMarketPrice || usdTwdRate;
-        } else {
-          // 同一檔的多單、空單共用同一個報價
-          holdings.filter(h => !isFut(h) && qsymOf(h) === q.symbol)
-            .forEach(h => applyQuote(h.symbol, q.regularMarketPrice, q.regularMarketPreviousClose, q.stale || q.estimated, q.delayed));
+  return true;
+}
+async function pollMarket(k,force=false){
+  const state=pollStates[k];
+  if(document.hidden || state.busy) return state.busy||undefined;
+  const symbols=marketSymbols(k), generation=accountGeneration;
+  if(!symbols.length){state.next=Date.now()+60000;return;}
+  const interval=k==="FX"?60000:tradingWindow(k)?(k==="US"?10000:3000):60000;
+  const slow=k==="FX" || (Date.now()>=state.slowAt && (state.missing || symbols.some(sym=>k==="FUT"?holdings.some(h=>h.fkey===sym&&!liveMeta[h.symbol]?.quoteTime):holdings.some(h=>qsymOf(h)===sym&&!liveMeta[h.symbol]?.quoteTime))));
+  if(slow)state.slowAt=Date.now()+60000;
+  state.next=Date.now()+interval;
+  const size=k==="TW"?(slow?6:12):k==="FUT"?4:5;
+  const batches=[];for(let i=0;i<symbols.length;i+=size)batches.push(symbols.slice(i,i+size));
+  state.busy=(async()=>{
+    let successes=0;const returned=new Set();
+    await Promise.all(batches.map(async batch=>{
+      try{
+        const params=new URLSearchParams({[k==="FUT"?"futures":"symbols"]:batch.join(","),noFX:"1",fast:slow?"0":"1",_:String(Date.now())});
+        const res=await fetch(WORKER_URL+"?"+params,{cache:"no-store",signal:AbortSignal.timeout(slow?22000:7000)});
+        if(!res.ok)throw Error("HTTP "+res.status);
+        const data=await res.json();
+        if(generation!==accountGeneration)return;
+        const quotes=k==="FUT"?data.futuresResult:data.quoteResponse?.result;
+        if(!Array.isArray(quotes)||!quotes.length)throw Error("無行情");
+        for(const q of quotes){
+          if(q.symbol==="USDTWD=X"){if(q.regularMarketPrice>0){usdTwdRate=q.regularMarketPrice;fxReceived=true;successes++;returned.add(q.symbol);}continue;}
+          const target=k==="FUT"?q.key:q.symbol;
+          for(const h of holdings.filter(h=>k==="FUT"?isFut(h)&&h.fkey===target:!isFut(h)&&qsymOf(h)===target)){
+            const price=k==="FUT"?q.price:q.regularMarketPrice, prev=k==="FUT"?q.prev:q.regularMarketPreviousClose;
+            if(price>0){successes++;if(q.quoteTime) returned.add(target);applyQuote(h.symbol,price,prev,{...q,referenceOnly:q.referenceOnly||q.source==="mis-prev"||q.source==="finmind"});}
+          }
         }
-      });
-    } catch (e) {
-      console.error("抓取股價失敗:", e);
-    }
-  })().then(() => renderAll());
-
-  // 期貨 (一個合約的多單、空單共用同一個報價)
-  const futTask = (async () => {
-    if (!futKeys.length) return;
-    try {
-      const res = await fetch(
-        `${WORKER_URL}?futures=${encodeURIComponent(futKeys.join(","))}&_=${Date.now()}`,
-        { cache: "no-store", signal: AbortSignal.timeout(15000) }
-      );
-      if (!res.ok) return;
-      const data = await res.json();
-      (data.futuresResult || []).forEach(q => {
-        holdings.filter(h => isFut(h) && h.fkey === q.key)
-          .forEach(h => applyQuote(h.symbol, q.price, q.prev, q.stale));
-      });
-    } catch (e) {
-      console.error("抓取期貨報價失敗:", e);
-    }
-  })().then(() => renderAll());
-
-  await Promise.all([stockTask, futTask]);
-
-  const missing = holdings.filter(h => liveQuotes[h.symbol] === undefined).map(h => h.symbol);
-  if (missing.length) console.warn("抓不到報價:", missing);
-
-  lastFetchAt = Date.now();
-  renderAll();
-
-  // 抓不到 (或只拿到非即時價) 的標的，過幾秒自動再試，不必等下一個 60 秒
-  const missingNow = holdings.some(h => liveQuotes[h.symbol] === undefined);
-  const staleNow = holdings.some(h => liveStale[h.symbol]);
-  if (attempt < 3 && (missingNow || (staleNow && staleRetriesLeft > 0))) {
-    if (!missingNow) staleRetriesLeft--;
-    retryTimer = setTimeout(() => fetchData(attempt + 1), 3000 * (attempt + 1));
-  }
+        renderAll(); updateChartFromSamples();
+      } catch(e){console.warn(k,"行情查詢失敗",e.message);}
+    }));
+    if(generation!==accountGeneration){state.next=0;return;}
+    state.missing=symbols.some(sym=>!returned.has(sym));
+    if(successes){state.failures=0;lastFetchAt=Date.now();}
+    else state.failures=Math.min(4,state.failures+1);
+    if(state.missing && !slow && Date.now()>=state.slowAt-3000) state.next=Math.min(state.next,Math.max(Date.now()+1000,state.slowAt));
+    else state.next=Math.max(state.next,Date.now()+(state.failures?Math.min(60000,interval*2**state.failures):500));
+    renderAll();
+  })().finally(()=>{state.busy=false;});
+  return state.busy;
+}
+async function fetchData(){
+  if(document.hidden)return;
+  await Promise.all(Object.keys(pollStates).map(k=>pollMarket(k,true)));
 }
 
 // ---------- 畫面渲染 ----------
 function renderAll() {
   const rateEl = document.getElementById("usdTwdRate");
-  if (rateEl) rateEl.textContent = usdTwdRate.toFixed(3);
+  if (rateEl) rateEl.textContent = usdTwdRate.toFixed(3) + (fxReceived?"":" (估)");
 
   let totalValueTwd = 0;
   let totalCostTwd = 0;
@@ -781,10 +786,11 @@ function renderAll() {
   // 1. 未實現持股
   const grid = document.getElementById("holdingsGrid");
   if (grid) {
-    grid.innerHTML = "";
+    const oldCards=new Map([...grid.querySelectorAll(".stock-card")].map(el=>[el.dataset.symbol,el]));
+    grid.querySelectorAll(".empty-holdings").forEach(el=>el.remove());
 
     if (holdings.length === 0) {
-      grid.innerHTML = '<div style="color: var(--muted); grid-column: span 3;">尚無未實現持股。</div>';
+      grid.innerHTML = '<div class="empty-holdings" style="color: var(--muted); grid-column: span 3;">尚無未實現持股。</div>';
     }
 
     holdings.forEach(item => {
@@ -841,12 +847,13 @@ function renderAll() {
             <span>${short ? "放空" : "成本"} $${l.cost.toFixed(2)}</span>
             <span>${fmtQty(item, l.qty)}</span>
             <span class="${lotUp ? "val-up" : "val-down"}">${lotUp ? "+" : ""}$${Math.round(lotPnl).toLocaleString()}</span>
-            <button class="btn-lot-del" onclick="deleteLot('${esc(item.symbol)}','${esc(l.id)}')">✕</button>
+            <button class="btn-lot-del" onclick="deleteLot(${esc(JSON.stringify(item.symbol))},${esc(JSON.stringify(l.id))})">✕</button>
           </div>`;
       }).join("");
 
       const card = document.createElement("div");
       card.className = "stock-card";
+      card.dataset.symbol=item.symbol;
       card.innerHTML = `
         <div>
           <div class="stock-header">
@@ -854,7 +861,7 @@ function renderAll() {
             <span class="badge">${esc(marketLabel(item))}</span>
           </div>
           <div class="stock-info">
-            <div class="span2">現價: $${price.toFixed(2)} ${chgHtml}${liveStale[item.symbol] ? ' <span class="chg chg-na">(非即時)</span>' : ""}</div>
+            <div class="span2">現價: ${hasQuote?"$"+price.toFixed(2):"--（暫以成本估算損益）"} ${chgHtml}<div class="quote-meta">${esc(quoteLabel(item.symbol))}</div></div>
             <div>${fut ? "均價" : short ? "均放空價" : "均成本"}: $${avg.toFixed(2)}</div>
             <div>${fut ? (item.side === "S" ? "空單" : "多單") : short ? "空單" : "持有"}: ${fmtQty(item, qty)}</div>
             <div class="span2">${fut ? "名目價值" : short ? "空單市值" : "市值"}(NT): $${Math.round(valTwd).toLocaleString()}${fut ? ` <span class="chg chg-na">每點 ${mult}</span>` : ""}</div>
@@ -863,20 +870,33 @@ function renderAll() {
               <span>${sign}$${Math.round(pnlTwd).toLocaleString()} (${pnlExtra})</span>
             </div>
           </div>
-          <div class="lots-toggle" onclick="toggleLots('${esc(item.symbol)}')">
+          <div class="lots-toggle" onclick="toggleLots(${esc(JSON.stringify(item.symbol))})">
             ${expanded ? "▼" : "▶"} 分批成本 (${item.lots.length} 筆)
           </div>
           ${expanded ? `<div class="lots-list">${lotsRows}</div>` : ""}
         </div>
         <div class="card-actions">
-          <button class="btn-sell" onclick="sellStock('${esc(item.symbol)}')">${fut ? "💰 平倉" : short ? "🔄 回補" : "💰 賣出"}</button>
-          <button class="btn-del" onclick="deleteStock('${esc(item.symbol)}')">刪除</button>
+          <button class="btn-chart" data-chart="${esc(item.symbol)}">走勢圖</button>
+          <button class="btn-sell" onclick="sellStock(${esc(JSON.stringify(item.symbol))})">${fut ? "💰 平倉" : short ? "🔄 回補" : "💰 賣出"}</button>
+          <button class="btn-del" onclick="deleteStock(${esc(JSON.stringify(item.symbol))})">刪除</button>
         </div>
       `;
-      grid.appendChild(card);
+      const existing=oldCards.get(item.symbol);
+      if(existing && existing.innerHTML!==card.innerHTML) {
+        for(const selector of [".stock-header",".stock-info",".lots-toggle",".lots-list",".card-actions"]){
+          const before=existing.querySelector(selector), after=card.querySelector(selector);
+          if(before && after && before.outerHTML!==after.outerHTML) before.replaceWith(after.cloneNode(true));
+          else if(before&&!after)before.remove();
+          else if(!before&&after) existing.firstElementChild.appendChild(after.cloneNode(true));
+        }
+      }
+      if(!existing)grid.appendChild(card);
+      oldCards.delete(item.symbol);
 
       tickerHtml += `<span class="ticker-item ${colorClass}">${esc(fut ? item.name : qsymOf(item))}${short ? "(空)" : ""} $${price.toFixed(2)}${chgText} (${sign}$${Math.round(pnlTwd).toLocaleString()})</span>`;
     });
+    for(const old of oldCards.values()) old.remove();
+    if(!grid.dataset.chartBound){grid.dataset.chartBound="1";grid.addEventListener("click",e=>{const btn=e.target.closest("[data-chart]");if(btn)openChart(btn.dataset.chart);});}
   }
 
   // 2. 總統計
@@ -908,7 +928,10 @@ function renderAll() {
   // 3. 已實現紀錄
   let sumRealizedTwd = 0;
   const realizedTbody = document.getElementById("realizedTableBody");
-  if (realizedTbody) {
+  const realizedKey=JSON.stringify(realizedList);
+  if(realizedTbody && realizedTbody.dataset.key===realizedKey)sumRealizedTwd=realizedList.reduce((a,r)=>a+r.pnlTwd,0);
+  else if (realizedTbody) {
+    realizedTbody.dataset.key=realizedKey;
     realizedTbody.innerHTML = "";
 
     if (realizedList.length === 0) {
@@ -947,6 +970,195 @@ function renderAll() {
   // 跑馬燈
   const tickerTrackEl = document.getElementById("tickerTrack");
   if (tickerTrackEl) {
-    tickerTrackEl.innerHTML = tickerHtml ? (tickerHtml + tickerHtml) : '<span class="ticker-item">尚無持股資料</span>';
+    const html=tickerHtml ? tickerHtml+tickerHtml : '<span class="ticker-item">尚無持股資料</span>';
+    if(tickerTrackEl.dataset.content!==html){tickerTrackEl.innerHTML=html;tickerTrackEl.dataset.content=html;}
   }
+}
+
+// ---------- 走勢圖：歷史 K 棒 + 本機實際成交快照，不補造缺失資料 ----------
+// Lightweight Charts™ Copyright (c) 2025 TradingView, Inc. https://www.tradingview.com/
+let chartView=null, chartLibraryPromise=null;
+const SAMPLE_KEY="quoteSamplesV3";
+let sampleStore;
+try{sampleStore=JSON.parse(localStorage.getItem(SAMPLE_KEY)||"{}")||{};}catch{sampleStore={};}
+let sampleSaveAt=0;
+function sampleKey(h){return isFut(h)?"FUT:"+h.fkey:qsymOf(h);}
+function recordSample(symbol,price,ms,cumulativeVolume){
+  const h=holdings.find(h=>h.symbol===symbol);
+  if(!h || ms>Date.now()+10000 || ms<Date.now()-36*3600000)return;
+  const key=sampleKey(h), time=Math.floor(ms/1000);
+  const rows=Array.isArray(sampleStore[key])?sampleStore[key]:[];
+  if(rows.length && rows.at(-1).time>=time)return;
+  const previous=rows.at(-1);
+  const total=isFut(h)&&Number.isFinite(cumulativeVolume)&&cumulativeVolume>=0?cumulativeVolume:null;
+  const volume=total!==null && previous && Number.isFinite(previous.total) &&
+    time-previous.time<=15 && sessionKey(h,time)===sessionKey(h,previous.time) && total>=previous.total ? total-previous.total : null;
+  rows.push({time,price,total,volume});
+  sampleStore[key]=rows.filter(r=>r.time>Date.now()/1000-36*3600).slice(-2400);
+  for(const k of Object.keys(sampleStore))if(!Array.isArray(sampleStore[k])||!sampleStore[k].length||sampleStore[k].at(-1).time<Date.now()/1000-36*3600)delete sampleStore[k];
+  if(Date.now()-sampleSaveAt>15000){
+    try{
+      const keys=Object.keys(sampleStore).sort((a,b)=>sampleStore[b].at(-1).time-sampleStore[a].at(-1).time);
+      for(const k of keys.slice(30))delete sampleStore[k];
+      localStorage.setItem(SAMPLE_KEY,JSON.stringify(sampleStore));sampleSaveAt=Date.now();
+    }catch{}
+  }
+}
+window.addEventListener("pagehide",()=>{try{localStorage.setItem(SAMPLE_KEY,JSON.stringify(sampleStore));}catch{}});
+function sessionKey(h,time){
+  const zone=h.market==="US"?"America/New_York":"Asia/Taipei";
+  const date=new Date(time*1000), w=wallClock(zone,date);
+  if(!isFut(h))return w.date;
+  if(w.min<300)return wallClock(zone,new Date(date.getTime()-86400000)).date+":夜盤";
+  return w.date+(w.min>=900?":夜盤":":日盤");
+}
+function chartTime(time,zone,daily=false){
+  if(typeof time!=="number")return typeof time==="string"?time:`${time.year}-${time.month}-${time.day}`;
+  return new Intl.DateTimeFormat("zh-TW",{timeZone:zone, ...(daily?{month:"2-digit",day:"2-digit"}:{hour:"2-digit",minute:"2-digit",hourCycle:"h23"})}).format(new Date(time*1000));
+}
+function chartLibrary(){
+  if(window.LightweightCharts?.createChart)return Promise.resolve(window.LightweightCharts);
+  if(!chartLibraryPromise)chartLibraryPromise=new Promise((resolve,reject)=>{
+    const script=document.createElement("script");
+    script.src="https://cdn.jsdelivr.net/npm/lightweight-charts@5.0.8/dist/lightweight-charts.standalone.production.js";
+    script.onload=()=>window.LightweightCharts?.createChart?resolve(window.LightweightCharts):reject(Error("圖表套件版本不符"));
+    script.onerror=()=>reject(Error("無法載入圖表套件，請檢查網路或 CDN"));
+    document.head.appendChild(script);
+  }).catch(e=>{chartLibraryPromise=null;throw e;});
+  return chartLibraryPromise;
+}
+async function openChart(symbol){
+  const h=holdings.find(x=>x.symbol===symbol);if(!h)return;
+  disposeChart();
+  const dialog=document.getElementById("quoteDialog");
+  document.getElementById("chartTitle").textContent=h.name+" · "+(isFut(h)?h.fkey:qsymOf(h));
+  const select=document.getElementById("chartInterval");
+  select.value="line";select.querySelector('option[value="1d"]').disabled=isFut(h);
+  chartView={symbol,interval:"line",history:null,nextHistory:Infinity,loading:false,zone:h.market==="US"?"America/New_York":"Asia/Taipei",serial:0,fit:true};
+  document.getElementById("chartReadout").textContent="載入中…";
+  document.getElementById("chartStatus").textContent="正在載入圖表";
+  if(!dialog.open)dialog.showModal();
+  const view=chartView;
+  try{await chartLibrary();if(chartView!==view)return;resetChart();await loadChartHistory();}
+  catch(e){if(chartView===view)document.getElementById("chartStatus").textContent=e.message;}
+}
+function disposeChart(){
+  const v=chartView;if(!v)return;
+  chartView=null;v.abort?.abort();v.observer?.disconnect();v.chart?.remove();
+  document.getElementById("chartCanvas").replaceChildren();
+}
+function resetChart(){
+  const v=chartView;if(!v || !window.LightweightCharts)return;
+  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.lines=[];
+  v.observer?.disconnect();v.chart?.remove();
+  const canvas=document.getElementById("chartCanvas");
+  const L=window.LightweightCharts, h=holdings.find(h=>h.symbol===v.symbol);
+  if(!h)return;
+  const fmt=t=>chartTime(t,v.zone,v.interval==="1d");
+  v.chart=L.createChart(canvas,{width:canvas.clientWidth,height:canvas.clientHeight,
+    layout:{background:{type:"solid",color:"#101827"},textColor:"#a9b8d0",attributionLogo:true},
+    grid:{vertLines:{color:"#202c40"},horzLines:{color:"#202c40"}},
+    localization:{locale:"zh-TW",timeFormatter:fmt},
+    timeScale:{timeVisible:v.interval!=="1d",secondsVisible:false,tickMarkFormatter:fmt,borderColor:"#34415b"},
+    rightPriceScale:{borderColor:"#34415b",scaleMargins:{top:.1,bottom:.25}},
+    crosshair:{mode:L.CrosshairMode.Normal}});
+  const prev=livePrev[v.symbol];
+  v.baseline=v.interval==="line"&&prev>0;
+  v.series=v.interval==="line"?(v.baseline?
+    v.chart.addSeries(L.BaselineSeries,{baseValue:{type:"price",price:prev},topLineColor:"#ff6767",bottomLineColor:"#00d99a",topFillColor1:"rgba(255,77,77,.22)",topFillColor2:"rgba(255,77,77,.02)",bottomFillColor1:"rgba(0,230,118,.02)",bottomFillColor2:"rgba(0,230,118,.2)",lineWidth:2}):
+    v.chart.addSeries(L.LineSeries,{color:"#00d2ff",lineWidth:2})):
+    v.chart.addSeries(L.CandlestickSeries,{upColor:"#ff6767",downColor:"#00d99a",borderUpColor:"#ff6767",borderDownColor:"#00d99a",wickUpColor:"#ff6767",wickDownColor:"#00d99a"});
+  v.volume=v.chart.addSeries(L.HistogramSeries,{priceScaleId:"volume",priceFormat:{type:"volume"},lastValueVisible:false,priceLineVisible:false});
+  v.volume.priceScale().applyOptions({scaleMargins:{top:.79,bottom:0}});
+  v.avg=v.chart.addSeries(L.LineSeries,{color:"#f4c361",lineWidth:1,priceLineVisible:false,lastValueVisible:false});
+  v.chart.subscribeCrosshairMove(param=>{
+    if(chartView!==v)return;
+    const b=param.seriesData?.get(v.series), vol=param.seriesData?.get(v.volume);
+    if(!b){renderChartReadout(v);return;}
+    document.getElementById("chartReadout").textContent=`${fmt(param.time)} · ${b.value!=null?"價格 "+b.value.toFixed(2):"開 "+b.open.toFixed(2)+" 高 "+b.high.toFixed(2)+" 低 "+b.low.toFixed(2)+" 收 "+b.close.toFixed(2)}${vol?" · 量 "+vol.value.toLocaleString():""}`;
+  });
+  v.observer=new ResizeObserver(()=>v.chart?.resize(canvas.clientWidth,canvas.clientHeight));v.observer.observe(canvas);
+  updateChartFromSamples();
+}
+async function loadChartHistory(){
+  const v=chartView;if(!v||v.loading||!v.series||document.hidden)return;
+  const h=holdings.find(h=>h.symbol===v.symbol);if(!h){document.getElementById("quoteDialog").close();return;}
+  if(isFut(h)){v.nextHistory=Infinity;updateChartFromSamples();return;}
+  const serial=++v.serial;
+  v.loading=true;v.nextHistory=Date.now()+(v.interval==="1d"?300000:60000);
+  const controller=new AbortController();v.abort=controller;
+  const timeout=setTimeout(()=>controller.abort(),16000);
+  try{
+    const interval=v.interval==="line"?"1m":v.interval;
+    const params=new URLSearchParams({action:"history",symbol:qsymOf(h),interval});
+    const res=await fetch(WORKER_URL+"?"+params,{signal:controller.signal,cache:"no-store"});
+    if(!res.ok)throw Error("歷史資料無法取得");
+    const data=await res.json();
+    if(!Array.isArray(data.bars)||!data.bars.length)throw Error("沒有可用的歷史資料");
+    if(chartView!==v||v.serial!==serial)return;
+    v.history=data;v.historyError="";v.historyFailures=0;
+  }catch(e){if(chartView===v&&v.serial===serial){v.historyError="歷史行情暫不可用，稍後重試";v.historyFailures=Math.min((v.historyFailures||0)+1,4);v.nextHistory=Date.now()+60000*2**v.historyFailures;}}
+  finally{
+    clearTimeout(timeout);
+    if(chartView===v&&v.serial===serial){v.loading=false;updateChartFromSamples();}
+  }
+}
+function composeChartBars(h,v){
+  const hist=(v.history?.bars||[]).filter(b=>Number.isFinite(b.time)&&[b.open,b.high,b.low,b.close].every(n=>Number.isFinite(n)&&n>0)).sort((a,b)=>a.time-b.time);
+  const samples=(sampleStore[sampleKey(h)]||[]).filter(r=>Number.isFinite(r.time)&&r.price>0);
+  const intraday=v.interval!=="1d";
+  const latest=Math.max(hist.at(-1)?.time||0,intraday?samples.at(-1)?.time||0:0);
+  const session=latest?sessionKey(h,latest):"";
+  const bars=new Map();
+  for(const b of hist)if(!intraday||sessionKey(h,b.time)===session)bars.set(b.time,{...b});
+  const cutoff=bars.size?Math.max(...bars.keys()):0, step=v.interval==="5m"?300:60;
+  if(intraday){
+    for(const r of samples){
+      if(sessionKey(h,r.time)!==session)continue;
+      const time=v.interval==="line"?r.time:Math.floor(r.time/step)*step;
+      // 完整歷史 K 棒不覆蓋；僅在歷史資料末端之後追加實際輪詢快照。
+      if(time<=cutoff || (v.interval==="line" && cutoff && time<cutoff+60))continue;
+      const b=bars.get(time);
+      if(b){b.high=Math.max(b.high,r.price);b.low=Math.min(b.low,r.price);b.close=r.price;if(Number.isFinite(r.volume))b.volume=(b.volume??0)+r.volume;}
+      else bars.set(time,{time,open:r.price,high:r.price,low:r.price,close:r.price,volume:Number.isFinite(r.volume)?r.volume:null,sampled:true});
+    }
+  }
+  return {bars:[...bars.values()].sort((a,b)=>a.time-b.time),session};
+}
+function renderChartReadout(v){
+  const h=holdings.find(h=>h.symbol===v.symbol);if(!h)return;
+  const p=liveQuotes[h.symbol],prev=livePrev[h.symbol];
+  document.getElementById("chartReadout").textContent=(p>0?`現價 ${p.toFixed(2)}${prev>0?" · "+fmtPct((p-prev)/prev*100):""}`:"現價尚無資料")+" · "+quoteLabel(h.symbol);
+}
+function updateChartFromSamples(){
+  const v=chartView;if(!v||!v.series)return;
+  const h=holdings.find(h=>h.symbol===v.symbol);if(!h){document.getElementById("quoteDialog").close();return;}
+  const {bars,session}=composeChartBars(h,v);
+  const prev=livePrev[h.symbol]||(v.interval!=="1d"?v.history?.prev:null);
+  const cost=avgCost(h), L=window.LightweightCharts;
+  if(v.baseline&&prev>0)v.series.applyOptions({baseValue:{type:"price",price:prev}});
+  else if(v.interval==="line"&&prev>0)v.series.applyOptions({color:(bars.at(-1)?.close||prev)>=prev?"#ff6767":"#00d99a"});
+  const signature=JSON.stringify([bars,prev,cost]);
+  if(v.signature!==signature || v.fit){
+    v.signature=signature;
+    v.series.setData(bars.map(b=>v.interval==="line"?{time:b.time,value:b.close}:{time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));
+    v.volume.setData(bars.filter(b=>Number.isFinite(b.volume)).map(b=>({time:b.time,value:b.volume,color:b.close>=b.open?"#a74b57":"#16866f"})));
+    let weighted=0,volume=0;
+    const average=[];
+    if(v.interval!=="1d")for(const b of bars){
+      if(Number.isFinite(b.volume)&&b.volume>0){volume+=b.volume;weighted+=(b.high+b.low+b.close)/3*b.volume;average.push({time:b.time,value:weighted/volume});}
+    }
+    v.avg.setData(average);
+    for(const line of v.lines||[])v.series.removePriceLine(line);
+    v.lines=[];
+    for(const [price,title,color] of [[prev,"昨收／參考","#9ba9bc"],[cost,"個人成本","#00d2ff"]]){
+      if(price>0)v.lines.push(v.series.createPriceLine({price,title,color,lineWidth:1,lineStyle:L.LineStyle.Dashed,axisLabelVisible:true}));
+    }
+    if(v.fit&&bars.length){v.chart.timeScale().fitContent();v.fit=false;}
+  }
+  renderChartReadout(v);
+  const note=isFut(h)?"指定月份合約 · 本機實際輪詢快照（非完整逐筆行情）；未開網頁期間無資料；成交量為相鄰快照累計量增量（部分區間），無日 K":
+    `歷史資料：${v.history?.source||"尚未取得"}（可能延遲）；輪詢快照另補於尾端，快照 K 棒非完整 OHLC，成交量留空。`;
+  document.getElementById("chartStatus").textContent=(session?`資料交易日 ${session} · `:"尚無走勢資料 · ")+note+" · "+(h.market==="US"?"美東時間":"台北時間")+(v.historyError?" · "+v.historyError:"");
+  document.getElementById("chartLegend").textContent="藍線：個人成本　灰線：昨收／參考　金線：成交量加權近似均價（有可用成交量才顯示）";
 }

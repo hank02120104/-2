@@ -297,6 +297,18 @@
       0% { transform: translateX(0); }
       100% { transform: translateX(-50%); }
     }
+  
+    .quote-meta { font-size: 11px; line-height: 1.5; color: #a0afc4; margin-top: 4px; overflow-wrap:anywhere; }
+    .btn-chart { background: #18334a; color: #8fe9ff; border: 1px solid #31506b; border-radius: 6px; padding: 7px 10px; cursor: pointer; font-size: 12px; }
+    #quoteDialog { width: min(900px, calc(100vw - 24px)); max-height: 94dvh; overflow: auto; margin: auto; color: var(--text); background: var(--card-bg); border: 1px solid var(--border); border-radius: 14px; padding: 18px; }
+    #quoteDialog::backdrop { background: rgba(0,0,0,.75); }
+    .quote-dialog-header {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+    #chartCanvas { height: clamp(290px, 55vh, 490px); width:100%; margin:12px 0; border:1px solid var(--border); overflow:hidden; }
+    #chartReadout {color: #e2e8f0; font-size:14px; margin-top:12px; line-height:1.5; min-height:36px;}
+    #chartStatus,#chartLegend,.chart-credit { font-size:12px; color:#a0afc4; line-height:1.5; margin-top:7px; }
+    .chart-credit a {color:#8fe9ff;}
+    #chartInterval {max-width: 160px; width:auto;}
+    @media(max-width:500px){ #quoteDialog {padding:12px;} #chartCanvas {height: 45vh;} .card-actions {flex-wrap:wrap;} }
   </style>
 </head>
 <body>
@@ -338,7 +350,7 @@
       <div class="stat-title">美金匯率 (USD/TWD)</div>
       <div class="stat-value" id="usdTwdRate">--</div>
       <div class="stat-sub">
-        <span id="countdownText">60 秒後更新</span>
+        <span id="countdownText">行情載入中</span>
         <button class="btn-refresh" onclick="manualRefresh()">立即更新</button>
       </div>
     </div>
@@ -381,7 +393,7 @@
           <input type="number" id="futMult" step="any" min="0" placeholder="每點價值 (NT$)">
           <input type="number" id="futQty" step="1" min="0" placeholder="口數">
         </div>
-        <button type="submit" class="btn-add">加入投資組合</button>
+        <button type="submit" class="btn-add" disabled>加入投資組合</button>
       </div>
       <div class="form-hint" id="lookupHint">💡 台股輸入代號後會自動帶出名稱；查不到時請自行輸入。</div>
     </form>
@@ -414,7 +426,26 @@
     <div class="ticker-track" id="tickerTrack"></div>
   </div>
 
+  <dialog id="quoteDialog" aria-labelledby="chartTitle">
+    <div class="quote-dialog-header">
+      <h3 id="chartTitle">當日走勢</h3>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <select id="chartInterval" aria-label="圖表週期">
+          <option value="line">當日分時</option>
+          <option value="1m">1 分 K</option>
+          <option value="5m">5 分 K</option>
+          <option value="1d">日 K（3 個月）</option>
+        </select>
+        <button class="btn-primary" id="chartClose" type="button">關閉</button>
+      </div>
+    </div>
+    <div id="chartReadout" aria-live="off"></div>
+    <div id="chartCanvas"></div>
+    <p id="chartLegend"></p>
+    <p id="chartStatus" role="status"></p>
+    <p class="chart-credit">圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a></p>
+  </dialog>
   <!-- 帶版本號引入腳本，防手機瀏覽器快取 -->
-  <script src="app.js?v=2.4.3"></script>
+  <script src="app.js?v=3.0.0"></script>
 </body>
 </html>
