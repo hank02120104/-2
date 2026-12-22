@@ -774,6 +774,7 @@ async function pollMarket(k,force=false){
         for(const q of quotes){
           if(q.symbol==="USDTWD=X"){if(applyFxQuote(q)){successes++;returned.add(q.symbol);}continue;}
           const target=k==="FUT"?q.key:q.symbol;
+          if(k==="TW" && ["mis","mis-prev","mis-cache"].includes(q.source)) recordRegularLots(target,q.regularLots,q.regularVolumeTime);
           for(const h of holdings.filter(h=>k==="FUT"?isFut(h)&&h.fkey===target:!isFut(h)&&qsymOf(h)===target)){
             const price=k==="FUT"?q.price:q.regularMarketPrice, prev=k==="FUT"?q.prev:q.regularMarketPreviousClose;
             if(price>0){successes++;if(q.quoteTime) returned.add(target);applyQuote(h.symbol,price,prev,{...q,referenceOnly:q.referenceOnly||q.source==="mis-prev"||q.source==="finmind"});}
@@ -1077,7 +1078,57 @@ function disposeChart(){
   chartView=null;v.abort?.abort();v.observer?.disconnect();v.chart?.remove();
   document.getElementById("chartCanvas").replaceChildren();
 }
-// 原始歷史量保留為股數；只在圖表呈現階段轉成張，期貨則保留口數。
+// 台股只採用 MIS 整股市場累計量差額，從不混入 Yahoo 或零股成交量。
+const REGULAR_LOTS_KEY="regularLotsV33";
+let regularLotsStore={};
+try{regularLotsStore=JSON.parse(localStorage.getItem(REGULAR_LOTS_KEY)||"{}")||{};}catch{}
+let regularSaveAt=0;
+function persistRegularLots(){try{localStorage.setItem(REGULAR_LOTS_KEY,JSON.stringify(regularLotsStore));regularSaveAt=Date.now();}catch{}}
+window.addEventListener("pagehide",persistRegularLots);
+function recordRegularLots(symbol,total,ms){
+  if(!symbol||!Number.isSafeInteger(total)||total<0||!Number.isFinite(ms)||ms>Date.now()+10000||ms<Date.now()-36*3600000)return;
+  const w=wallClock("Asia/Taipei",new Date(ms));
+  if(w.min<540||w.min>810)return;
+  let r=regularLotsStore[symbol];
+  if(!r||r.day!==w.date){
+    // 首筆是基準，不把開網頁之前的累計成交量算成一分鐘成交量。
+    if(r&&r.day>w.date)return;
+    r=regularLotsStore[symbol]={day:w.date,total,ms,buckets:{}};
+  }else{
+    if(ms<r.ms||total<r.total||(ms===r.ms&&total===r.total))return;
+    const delta=total-r.total;
+    if(ms-r.ms<=15000){
+      // 跨分鐘的少量無法拆分，歸入後一次快照所在分鐘；僅為輪詢區間量。
+      const bucket=Math.floor(ms/60000)*60;
+      r.buckets[bucket]=(r.buckets[bucket]||0)+delta;
+    }
+    r.total=total;r.ms=ms;
+  }
+  for(const k of Object.keys(regularLotsStore))if(Date.now()-regularLotsStore[k].ms>36*3600000)delete regularLotsStore[k];
+  const keys=Object.keys(regularLotsStore).sort((a,b)=>regularLotsStore[b].ms-regularLotsStore[a].ms);
+  for(const k of keys.slice(30))delete regularLotsStore[k];
+  if(Date.now()-regularSaveAt>10000)persistRegularLots();
+}
+function isTwStock(h){return h.market==="TW"||h.market==="TWO";}
+function regularChartVolume(h,v,bars,session){
+  if(v.interval==="1d")return []; // 日成交資訊未能分離一般交易，不把混合日成交量冒稱整股。
+  const r=regularLotsStore[qsymOf(h)];
+  if(!r||r.day!==session)return [];
+  const step=v.interval==="5m"?300:60, grouped=new Map();
+  for(const [t,qty] of Object.entries(r.buckets)){
+    if(!Number.isSafeInteger(qty)||qty<0)continue;
+    const bucket=Math.floor(Number(t)/step)*step;
+    grouped.set(bucket,(grouped.get(bucket)||0)+qty);
+  }
+  const prices=new Map();
+  for(const b of bars)prices.set(Math.floor(b.time/step)*step,b);
+  return [...grouped].sort((a,b)=>a[0]-b[0]).map(([time,value])=>{
+    const b=prices.get(time);
+    return {time,value,color:b?(b.close>=b.open?"#a74b57":"#16866f"):"#64748b"};
+  });
+}
+// 美股和期貨仍保留原單位。
+
 function chartVolumeUnit(h){
   return isFut(h)?"口":h.market==="US"?"股":"張";
 }
@@ -1117,13 +1168,15 @@ function resetChart(){
     v.chart.addSeries(L.LineSeries,{color:"#00d2ff",lineWidth:2})):
     v.chart.addSeries(L.CandlestickSeries,{upColor:"#ff6767",downColor:"#00d99a",borderUpColor:"#ff6767",borderDownColor:"#00d99a",wickUpColor:"#ff6767",wickDownColor:"#00d99a"});
   v.volumeUnit=chartVolumeUnit(h);
-  v.volume=v.chart.addSeries(L.HistogramSeries,{priceScaleId:"left",title:"成交量（"+v.volumeUnit+"）",priceFormat:{type:"custom",minMove:v.volumeUnit==="張"?.001:1,formatter:value=>formatChartVolume(value,v.volumeUnit)},lastValueVisible:false,priceLineVisible:false});
+  v.volume=v.chart.addSeries(L.HistogramSeries,{priceScaleId:"left",title:"成交量（"+v.volumeUnit+"）",priceFormat:{type:"custom",minMove:1,formatter:value=>formatChartVolume(value,v.volumeUnit)},lastValueVisible:false,priceLineVisible:false});
   v.volume.priceScale().applyOptions({scaleMargins:{top:.79,bottom:0}});
   v.avg=v.chart.addSeries(L.LineSeries,{color:"#f4c361",lineWidth:1,priceLineVisible:false,lastValueVisible:false});
   v.chart.subscribeCrosshairMove(param=>{
     if(chartView!==v)return;
-    const b=param.seriesData?.get(v.series), vol=param.seriesData?.get(v.volume);
-    if(!b){renderChartReadout(v);return;}
+    const b=param.seriesData?.get(v.series);
+    const step=v.interval==="5m"?300:60;
+    const vol=isTwStock(h)&&v.interval!=="1d"&&typeof param.time==="number"?v.regularVolumeMap?.get(Math.floor(param.time/step)*step):param.seriesData?.get(v.volume);
+    if(!b){renderChartReadout(v);if(vol)document.getElementById("chartReadout").textContent+=" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit);return;}
     document.getElementById("chartReadout").textContent=`${fmt(param.time)} · ${b.value!=null?"價格 "+b.value.toFixed(2):"開 "+b.open.toFixed(2)+" 高 "+b.high.toFixed(2)+" 低 "+b.low.toFixed(2)+" 收 "+b.close.toFixed(2)}${vol?" · 成交量 "+formatChartVolume(vol.value,v.volumeUnit):" · 成交量 --"}`;
   });
   v.observer=new ResizeObserver(()=>v.chart?.resize(canvas.clientWidth,canvas.clientHeight));v.observer.observe(canvas);
@@ -1192,15 +1245,26 @@ function updateChartFromSamples(){
   const cost=avgCost(h), L=window.LightweightCharts;
   if(v.baseline&&prev>0)v.series.applyOptions({baseValue:{type:"price",price:prev}});
   else if(v.interval==="line"&&prev>0)v.series.applyOptions({color:(bars.at(-1)?.close||prev)>=prev?"#ff6767":"#00d99a"});
-  const signature=JSON.stringify([bars,prev,cost]);
+  const volumeBars=isTwStock(h)?regularChartVolume(h,v,bars,session):chartVolumeData(h,bars);
+  v.regularVolumeMap=new Map(volumeBars.map(b=>[b.time,b]));
+  const signature=JSON.stringify([bars,prev,cost,volumeBars]);
   if(v.signature!==signature || v.fit){
     v.signature=signature;
     v.series.setData(bars.map(b=>v.interval==="line"?{time:b.time,value:b.close}:{time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));
-    v.volume.setData(chartVolumeData(h,bars));
+    v.volume.setData(volumeBars);
     let weighted=0,volume=0;
     const average=[];
-    if(v.interval!=="1d")for(const b of bars){
-      if(Number.isFinite(b.volume)&&b.volume>0){volume+=b.volume;weighted+=(b.high+b.low+b.close)/3*b.volume;average.push({time:b.time,value:weighted/volume});}
+    if(v.interval!=="1d"){
+      if(isTwStock(h)){
+        const step=v.interval==="5m"?300:60, prices=new Map();
+        for(const b of bars)prices.set(Math.floor(b.time/step)*step,b);
+        for(const b of volumeBars){
+          const p=prices.get(b.time);
+          if(p&&b.value>0){volume+=b.value;weighted+=(p.high+p.low+p.close)/3*b.value;average.push({time:b.time,value:weighted/volume});}
+        }
+      }else for(const b of bars){
+        if(Number.isFinite(b.volume)&&b.volume>0){volume+=b.volume;weighted+=(b.high+b.low+b.close)/3*b.volume;average.push({time:b.time,value:weighted/volume});}
+      }
     }
     v.avg.setData(average);
     for(const line of v.lines||[])v.series.removePriceLine(line);
@@ -1212,7 +1276,10 @@ function updateChartFromSamples(){
   }
   renderChartReadout(v);
   const note=isFut(h)?"指定月份合約 · 本機實際輪詢快照（非完整逐筆行情）；未開網頁期間無資料；成交量為相鄰快照累計量增量（部分區間），無日 K":
-    `歷史資料：${v.history?.source||"尚未取得"}（可能延遲）；輪詢快照另補於尾端，快照 K 棒非完整 OHLC，成交量留空。`;
-  document.getElementById("chartStatus").textContent=(session?`資料交易日 ${session} · `:"尚無走勢資料 · ")+note+" · "+(h.market==="US"?"美東時間":"台北時間")+(v.historyError?" · "+v.historyError:"");
-  document.getElementById("chartLegend").textContent="成交量單位："+chartVolumeUnit(h)+"　藍線：個人成本　灰線：昨收／參考　金線：成交量加權近似均價（有可用成交量才顯示）";
+    `歷史資料：${v.history?.source||"尚未取得"}（可能延遲）；輪詢快照另補於尾端，快照 K 棒非完整 OHLC。`;
+  const regular=isTwStock(h)?regularLotsStore[qsymOf(h)]:null;
+  const regularNote=isTwStock(h)?(v.interval==="1d"?"；日成交資料未能分離整股，成交量留空":
+    "；整股量取自證交所一般交易累計量差額，跨分鐘歸入後筆，未觀測區間留空"+(regular?.day===session?"；最新整股累計 "+regular.total.toLocaleString("zh-TW")+" 張":"")):"";
+  document.getElementById("chartStatus").textContent=(session?`資料交易日 ${session} · `:"尚無走勢資料 · ")+note+regularNote+" · "+(h.market==="US"?"美東時間":"台北時間")+(v.historyError?" · "+v.historyError:"");
+  document.getElementById("chartLegend").textContent=(isTwStock(h)?"一般整股成交量（張）":"成交量單位："+chartVolumeUnit(h))+"　藍線：個人成本　灰線：昨收／參考　金線：成交量加權近似均價（有可用成交量才顯示）";
 }
