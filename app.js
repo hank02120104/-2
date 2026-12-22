@@ -9,7 +9,21 @@ let currentAccount = urlParams.get("account") || localStorage.getItem("currentAc
 let holdings = [];
 let realizedList = [];
 let usdTwdRate = 32.25;
-let fxReceived=false;
+let fxReceived=false, fxMeta=null;
+try {
+  const cached=JSON.parse(localStorage.getItem("fxRateV31")||"null");
+  if(cached && Number.isFinite(cached.price) && cached.price>0 && Number.isFinite(cached.fetchedAt)) {
+    usdTwdRate=cached.price; fxMeta=cached;
+  }
+} catch{}
+function applyFxQuote(q){
+  const price=Number(q.regularMarketPrice);
+  if(!Number.isFinite(price)||price<=0)return false;
+  usdTwdRate=price; fxReceived=true;
+  fxMeta={price,source:q.source||"匯率行情",quoteTime:Number(q.quoteTime)||null,fetchedAt:Date.now()};
+  try{localStorage.setItem("fxRateV31",JSON.stringify(fxMeta));}catch{}
+  return true;
+}
 let liveQuotes = {}; // 最新價
 let livePrev = {};   // 前一日收盤價 (算今日漲跌幅用)
 let liveMeta = {};   // 每檔最近一次更新：{ ts, delayed }
@@ -170,6 +184,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
   document.getElementById("quoteDialog").addEventListener("close",disposeChart);
+  document.getElementById("chartFit").addEventListener("click",()=>{
+    if(chartView?.chart){chartView.chart.timeScale().fitContent();chartView.chart.priceScale("right").applyOptions({autoScale:true});}
+  });
   document.getElementById("chartClose").addEventListener("click",()=>{disposeChart();document.getElementById("quoteDialog").close();});
   document.getElementById("chartInterval").addEventListener("change",()=>{ if(chartView && window.LightweightCharts){chartView.interval=document.getElementById("chartInterval").value; resetChart(); loadChartHistory();} });
 });
@@ -686,7 +703,7 @@ window.deleteStock = deleteStock;
 // ---------- 抓取即時價格 ----------
 const pollStates=Object.fromEntries(["TW","US","FUT","FX"].map(k=>[k,{busy:false,next:0,slowAt:Date.now()+3000,failures:0,missing:false}]));
 function marketSymbols(k){
-  if(k==="FX") return holdings.some(h=>h.market==="US")?["USDTWD=X"]:[];
+  if(k==="FX") return ["USDTWD=X"]; // 不論持有何種資產，均獨立取得匯率
   return [...new Set(holdings.filter(h=>k==="TW"?["TW","TWO"].includes(h.market):h.market===k).map(h=>k==="FUT"?h.fkey:qsymOf(h)).filter(Boolean))];
 }
 function wallClock(zone,date=new Date()){
@@ -708,6 +725,14 @@ function quoteLabel(symbol){
   const source=({mis:"證交所",taifex:"期交所","mis-cache":"證交所暫存","mis-prev":"昨收","local-cache":"本機暫存","yahoo":"Yahoo","yahoo-delayed":"Yahoo 延遲",stooq:"Stooq",finmind:"FinMind 日資料"})[m.source]||m.source||"來源不明";
   const status=m.referenceOnly?"參考價":m.delayed?"延遲／未驗證":m.stale||Date.now()-m.quoteTime>60000?"最近成交／非即時":"最新查得報價（非串流）";
   return `${source} · ${status} · 資料時間 ${time}`;
+}
+function compactQuoteStatus(symbol){
+  const m=liveMeta[symbol];
+  if(!m)return "";
+  if(m.referenceOnly)return "參考價";
+  if(m.delayed)return "延遲";
+  if(m.stale||!m.quoteTime||Date.now()-m.quoteTime>60000)return "非即時";
+  return "";
 }
 function applyQuote(symbol, price, prev, info){
   if(!(Number.isFinite(price)&&price>0))return false;
@@ -747,7 +772,7 @@ async function pollMarket(k,force=false){
         const quotes=k==="FUT"?data.futuresResult:data.quoteResponse?.result;
         if(!Array.isArray(quotes)||!quotes.length)throw Error("無行情");
         for(const q of quotes){
-          if(q.symbol==="USDTWD=X"){if(q.regularMarketPrice>0){usdTwdRate=q.regularMarketPrice;fxReceived=true;successes++;returned.add(q.symbol);}continue;}
+          if(q.symbol==="USDTWD=X"){if(applyFxQuote(q)){successes++;returned.add(q.symbol);}continue;}
           const target=k==="FUT"?q.key:q.symbol;
           for(const h of holdings.filter(h=>k==="FUT"?isFut(h)&&h.fkey===target:!isFut(h)&&qsymOf(h)===target)){
             const price=k==="FUT"?q.price:q.regularMarketPrice, prev=k==="FUT"?q.prev:q.regularMarketPreviousClose;
@@ -775,7 +800,12 @@ async function fetchData(){
 // ---------- 畫面渲染 ----------
 function renderAll() {
   const rateEl = document.getElementById("usdTwdRate");
-  if (rateEl) rateEl.textContent = usdTwdRate.toFixed(3) + (fxReceived?"":" (估)");
+  if(rateEl){
+    const cached=fxMeta && (!fxReceived || Date.now()-fxMeta.fetchedAt>180000);
+    rateEl.textContent=usdTwdRate.toFixed(3)+(cached?" (暫存)":!fxMeta?" (估)":fxMeta.source==="fx-daily"?" (日)":"");
+    const source=fxMeta?.source==="fx-daily"?"每日參考匯率":fxMeta?.source==="yahoo"?"Yahoo 匯率（可能延遲）":fxMeta?.source||"";
+    rateEl.title=fxMeta?source+" · "+(fxMeta.quoteTime?"資料時間 "+new Date(fxMeta.quoteTime).toLocaleString("zh-TW"):"查詢時間 "+new Date(fxMeta.fetchedAt).toLocaleString("zh-TW")):"尚未取得匯率，暫以預設值估算";
+  }
 
   let totalValueTwd = 0;
   let totalCostTwd = 0;
@@ -861,7 +891,7 @@ function renderAll() {
             <span class="badge">${esc(marketLabel(item))}</span>
           </div>
           <div class="stock-info">
-            <div class="span2">現價: ${hasQuote?"$"+price.toFixed(2):"--（暫以成本估算損益）"} ${chgHtml}<div class="quote-meta">${esc(quoteLabel(item.symbol))}</div></div>
+            <div class="span2" title="${esc(quoteLabel(item.symbol))}">現價: ${hasQuote?"$"+price.toFixed(2):"--（暫以成本估算損益）"} ${chgHtml}${hasQuote&&compactQuoteStatus(item.symbol)?' <span class="chg chg-na">'+esc(compactQuoteStatus(item.symbol))+'</span>':""}</div>
             <div>${fut ? "均價" : short ? "均放空價" : "均成本"}: $${avg.toFixed(2)}</div>
             <div>${fut ? (item.side === "S" ? "空單" : "多單") : short ? "空單" : "持有"}: ${fmtQty(item, qty)}</div>
             <div class="span2">${fut ? "名目價值" : short ? "空單市值" : "市值"}(NT): $${Math.round(valTwd).toLocaleString()}${fut ? ` <span class="chg chg-na">每點 ${mult}</span>` : ""}</div>
@@ -1049,7 +1079,7 @@ function disposeChart(){
 }
 function resetChart(){
   const v=chartView;if(!v || !window.LightweightCharts)return;
-  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.lines=[];
+  v.abort?.abort(); v.serial++;v.loading=false;v.history=null;v.historyError="";v.nextHistory=Infinity;v.fit=true;v.historyFitDone=false;v.lines=[];
   v.observer?.disconnect();v.chart?.remove();
   const canvas=document.getElementById("chartCanvas");
   const L=window.LightweightCharts, h=holdings.find(h=>h.symbol===v.symbol);
@@ -1059,7 +1089,7 @@ function resetChart(){
     layout:{background:{type:"solid",color:"#101827"},textColor:"#a9b8d0",attributionLogo:true},
     grid:{vertLines:{color:"#202c40"},horzLines:{color:"#202c40"}},
     localization:{locale:"zh-TW",timeFormatter:fmt},
-    timeScale:{timeVisible:v.interval!=="1d",secondsVisible:false,tickMarkFormatter:fmt,borderColor:"#34415b"},
+    timeScale:{timeVisible:v.interval!=="1d",secondsVisible:false,tickMarkFormatter:fmt,borderColor:"#34415b",minBarSpacing:0.05,rightOffset:2},
     rightPriceScale:{borderColor:"#34415b",scaleMargins:{top:.1,bottom:.25}},
     crosshair:{mode:L.CrosshairMode.Normal}});
   const prev=livePrev[v.symbol];
@@ -1097,6 +1127,8 @@ async function loadChartHistory(){
     if(!Array.isArray(data.bars)||!data.bars.length)throw Error("沒有可用的歷史資料");
     if(chartView!==v||v.serial!==serial)return;
     v.history=data;v.historyError="";v.historyFailures=0;
+    // 本機快照先載入時可能只顯示幾筆；首次歷史行情抵達後重新顯示完整資料。
+    if(!v.historyFitDone){v.fit=true;v.historyFitDone=true;}
   }catch(e){if(chartView===v&&v.serial===serial){v.historyError="歷史行情暫不可用，稍後重試";v.historyFailures=Math.min((v.historyFailures||0)+1,4);v.nextHistory=Date.now()+60000*2**v.historyFailures;}}
   finally{
     clearTimeout(timeout);
@@ -1128,7 +1160,10 @@ function composeChartBars(h,v){
 function renderChartReadout(v){
   const h=holdings.find(h=>h.symbol===v.symbol);if(!h)return;
   const p=liveQuotes[h.symbol],prev=livePrev[h.symbol];
-  document.getElementById("chartReadout").textContent=(p>0?`現價 ${p.toFixed(2)}${prev>0?" · "+fmtPct((p-prev)/prev*100):""}`:"現價尚無資料")+" · "+quoteLabel(h.symbol);
+  const readout=document.getElementById("chartReadout");
+  const status=compactQuoteStatus(h.symbol);
+  readout.textContent=(p>0?`現價 ${p.toFixed(2)}${prev>0?" · "+fmtPct((p-prev)/prev*100):""}`:"現價尚無資料")+(p>0&&status?" · "+status:"");
+  readout.title=quoteLabel(h.symbol);
 }
 function updateChartFromSamples(){
   const v=chartView;if(!v||!v.series)return;
