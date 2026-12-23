@@ -173,6 +173,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   updateQtyInputs();
   setupFormEvents();
   setupV4();
+  setupNavigation5();
 
   // 1. 載入雲端資料
   await loadDataFromRemote();
@@ -201,6 +202,42 @@ document.addEventListener("DOMContentLoaded", async () => {
     if(chartView.chart&&window.LightweightCharts){resetChart();loadChartHistory();}
   });
 });
+
+// ---------- V5 分頁導覽（共用帳號與報價，不再載入資料） ----------
+function setupNavigation5(){
+  const pages=[...document.querySelectorAll(".app-page[data-page]")];
+  const links=[...document.querySelectorAll(".route-nav [data-route]")];
+  let current=null;
+  let redraw=0;
+  function redrawOverview(){
+    if(redraw)cancelAnimationFrame(redraw);
+    if(current==="overview")redraw=requestAnimationFrame(()=>{
+      redraw=0;
+      if(current==="overview"&&accountLoaded)renderPortfolio4();
+    });
+  }
+  function showRoute(){
+    const requested=window.location.hash.replace(/^#\/?/,"");
+    const page=pages.find(p=>p.dataset.page===requested)||pages[0];
+    if(!page)return;
+    const key=page.dataset.page;
+    if(requested&&key!==requested){
+      try{window.history.replaceState(null,"",window.location.pathname+window.location.search+"#/"+key);}catch(e){}
+    }
+    const changed=key!==current;
+    current=key;
+    for(const p of pages)p.hidden=p!==page;
+    for(const link of links){
+      if(link.dataset.route===key)link.setAttribute("aria-current","page");
+      else link.removeAttribute("aria-current");
+    }
+    document.title=(page.querySelector(".page-title")?.textContent||"投資組合")+"｜投資組合";
+    if(changed){window.scrollTo(0,0);redrawOverview();}
+  }
+  window.addEventListener("hashchange",showRoute);
+  window.addEventListener("resize",redrawOverview);
+  showRoute();
+}
 
 // ---------- 表單：代號 / 名稱自動帶入 ----------
 function updateQtyInputs() {
@@ -1515,7 +1552,7 @@ function perf4(rows){
 }
 function periodPnl4(rows,start){const last=rows.at(-1),base=rows.filter(r=>r.date<start).at(-1);return last&&base&&last.date>=start?last.equity-base.equity-(last.external-base.external):null;}
 function draw4(canvas,series,{percent=false}={}){
-  if(!canvas||canvas.hidden)return;
+  if(!canvas||canvas.hidden||canvas.closest?.("[hidden]"))return;
   const w=Math.max(200,canvas.clientWidth||400),h=canvas.clientHeight||140,dpr=Math.min(2,window.devicePixelRatio||1),ctx=canvas.getContext("2d");if(!ctx)return;
   canvas.width=w*dpr;canvas.height=h*dpr;ctx.scale(dpr,dpr);ctx.clearRect(0,0,w,h);
   const points=series.flatMap(s=>s.points.filter(p=>Number.isFinite(p.value)&&Number.isFinite(p.time)));
@@ -1670,7 +1707,7 @@ function resetTracking42(){
 }
 function setupV4(){
   const guard=()=>{if(accountLoaded)return true;alert("請先成功載入帳號資料。");return false;};
-  el4("portfolioSettingsToggle").onclick=()=>{el4("portfolioSettings").open=!el4("portfolioSettings").open;};
+  el4("portfolioSettingsToggle").onclick=()=>{window.location.hash="#/settings";};
   el4("captureSnapshot").onclick=()=>snapshot4(true);
   for(const id of ["equityPeriod","allocationMode","tradePeriod","watchSort"])el4(id).onchange=renderPortfolio4;
   el4("cashStartForm").onsubmit=e=>{e.preventDefault();if(!guard()||cashEnabled4())return;const n=number4(el4("openingCash").value);if(n===null)return;if(!confirm("確認起始現金及保證金本金不含持股市值與未實現損益？"))return;portfolioV4.openingCash=n;syncV4Inputs();saveAndSync(false,true);};
