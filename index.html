@@ -402,6 +402,12 @@
       .app-page .stat-value{font-size:19px;}
     }
     @media(max-width:350px){.app-page .stat-value{font-size:16px}.account-selector input{width:125px!important}}
+
+    .portfolio-toolbar {margin-top:0}
+    .portfolio-actions {display:flex;flex-wrap:wrap;gap:7px;}
+    .portfolio-collapse {background:#22354e;border:1px solid #355172;color:#cce2ff;white-space:nowrap;}
+    .portfolio-collapse:hover {background:#2c4666;}
+    #portfolioPanel.is-collapsed .v4-head {margin-bottom:0;}
   </style>
 </head>
 <body>
@@ -433,6 +439,8 @@
     <main id="appMain">
       <section class="app-page" data-page="overview" aria-labelledby="page-overview">
         <h1 class="page-title" id="page-overview">資產總覽</h1>
+  <div id="overviewSummarySlot">
+    <div id="sharedAssetSummary">
   <div class="top-grid">
     <div class="stat-card">
       <div class="stat-title">總市值估算 (NT)</div>
@@ -456,7 +464,8 @@
     </div>
   </div>
   <section class="v4-card" id="portfolioPanel">
-    <div class="v4-head"><h2>資產與績效</h2><div class="v4-toolbar"><button class="btn-primary" id="captureSnapshot">記錄資產</button><button class="btn-primary" id="portfolioSettingsToggle">現金／成本設定</button></div></div>
+    <div class="v4-head"><h2>資產與績效</h2><div class="v4-toolbar portfolio-toolbar"><div class="portfolio-actions" id="portfolioActions"><button class="btn-primary" id="captureSnapshot">記錄資產</button><button class="btn-primary" id="portfolioSettingsToggle">現金／成本設定</button></div><button class="btn-primary portfolio-collapse" id="portfolioCollapseToggle" type="button" aria-controls="portfolioBody" aria-expanded="true">收合 ▲</button></div></div>
+    <div id="portfolioBody">
     <div class="v4-grid" id="portfolioMetrics"></div>
     <p class="v4-note" id="portfolioHint"></p>
     <div class="v4-duo">
@@ -465,10 +474,14 @@
       </div>
       <div class="v4-inset"><div class="v4-head"><h3>持股配置</h3><select id="allocationMode" aria-label="配置維度"><option value="symbol">個股曝險</option><option value="market">市場曝險</option><option value="industry">產業曝險</option><option value="side">多空曝險</option><option value="assets">現金／資產</option></select></div><div class="v4-alloc"><div id="allocationRing"><span>尚無資料</span></div><div id="allocationLegend"></div></div><p class="v4-note" id="allocationHint"></p></div>
     </div>
+    </div>
   </section>
+    </div>
+  </div>
       </section>
       <section class="app-page" data-page="holdings" aria-labelledby="page-holdings" hidden>
         <h1 class="page-title" id="page-holdings">持股管理</h1>
+        <div id="holdingsSummarySlot"></div>
   <div class="form-card">
     <h3 style="font-size: 16px;">新增持股 <span style="font-size: 12px; color: var(--muted); font-weight: normal;">（同一檔股票會自動合併成本）</span></h3>
     <form id="addForm">
@@ -607,6 +620,6 @@
     <p class="chart-credit">圖表：<a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a></p>
   </dialog>
   <!-- 帶版本號引入腳本，防手機瀏覽器快取 -->
-  <script src="app.js?v=5.0.0"></script>
+  <script src="app.js?v=5.0.1"></script>
 </body>
 </html>

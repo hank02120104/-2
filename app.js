@@ -207,15 +207,39 @@ document.addEventListener("DOMContentLoaded", async () => {
 function setupNavigation5(){
   const pages=[...document.querySelectorAll(".app-page[data-page]")];
   const links=[...document.querySelectorAll(".route-nav [data-route]")];
-  let current=null;
-  let redraw=0;
-  function redrawOverview(){
-    if(redraw)cancelAnimationFrame(redraw);
-    if(current==="overview")redraw=requestAnimationFrame(()=>{
+  const shared=document.getElementById("sharedAssetSummary");
+  const slots={overview:document.getElementById("overviewSummarySlot"),holdings:document.getElementById("holdingsSummarySlot")};
+  const panel=document.getElementById("portfolioPanel"),body=document.getElementById("portfolioBody");
+  const actions=document.getElementById("portfolioActions"),toggle=document.getElementById("portfolioCollapseToggle");
+  const prefKey="portfolioSummaryExpandedV501";
+  let prefs={overview:true,holdings:false};
+  try{
+    const saved=JSON.parse(localStorage.getItem(prefKey)||"{}");
+    for(const key of Object.keys(prefs))if(typeof saved?.[key]==="boolean")prefs[key]=saved[key];
+  }catch(e){}
+  let current=null,redraw=0;
+  function redrawSummary(){
+    if(redraw){cancelAnimationFrame(redraw);redraw=0;}
+    if(slots[current]&&!body.hidden)redraw=requestAnimationFrame(()=>{
       redraw=0;
-      if(current==="overview"&&accountLoaded)renderPortfolio4();
+      if(slots[current]&&!body.hidden&&accountLoaded)renderPortfolio4();
     });
   }
+  function applyCollapse(){
+    const expanded=prefs[current];
+    body.hidden=!expanded;
+    actions.hidden=!expanded;
+    panel.classList.toggle("is-collapsed",!expanded);
+    toggle.setAttribute("aria-expanded",String(expanded));
+    toggle.textContent=expanded?"收合 ▲":"展開 ▼";
+  }
+  toggle.addEventListener("click",()=>{
+    if(!slots[current])return;
+    prefs[current]=!prefs[current];
+    try{localStorage.setItem(prefKey,JSON.stringify(prefs));}catch(e){}
+    applyCollapse();
+    redrawSummary();
+  });
   function showRoute(){
     const requested=window.location.hash.replace(/^#\/?/,"");
     const page=pages.find(p=>p.dataset.page===requested)||pages[0];
@@ -226,16 +250,20 @@ function setupNavigation5(){
     }
     const changed=key!==current;
     current=key;
+    if(slots[key]){
+      if(shared.parentElement!==slots[key])slots[key].appendChild(shared);
+      applyCollapse();
+    }
     for(const p of pages)p.hidden=p!==page;
     for(const link of links){
       if(link.dataset.route===key)link.setAttribute("aria-current","page");
       else link.removeAttribute("aria-current");
     }
     document.title=(page.querySelector(".page-title")?.textContent||"投資組合")+"｜投資組合";
-    if(changed){window.scrollTo(0,0);redrawOverview();}
+    if(changed){window.scrollTo(0,0);redrawSummary();}
   }
   window.addEventListener("hashchange",showRoute);
-  window.addEventListener("resize",redrawOverview);
+  window.addEventListener("resize",redrawSummary);
   showRoute();
 }
 
